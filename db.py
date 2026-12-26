@@ -1316,6 +1316,8 @@ class BotDatabase:
                 "status": "TEXT NOT NULL DEFAULT 'available'",
                 "has_received_sms": "INTEGER NOT NULL DEFAULT 0",
                 "added_at": "INTEGER NOT NULL DEFAULT 0",
+                # IVASSerial 2026-12-26: website (API) list position.
+                "ivas_pos": "INTEGER",
             },
             "messages": {
                 "range_name": "TEXT NOT NULL DEFAULT 'Unknown'",
@@ -1662,7 +1664,7 @@ class BotDatabase:
                           SELECT 1 FROM user_number_history h
                           WHERE h.user_id = ? AND h.number = n.number
                       )
-                    ORDER BY RANDOM()
+                    ORDER BY COALESCE(n.ivas_pos, 2000000000), n.added_at, n.number
                     LIMIT 1
                     """,
                     (range_name, user_id),
@@ -1685,7 +1687,7 @@ class BotDatabase:
                           SELECT 1 FROM user_number_history h
                           WHERE h.user_id = ? AND h.number = n.number
                       )
-                    ORDER BY COALESCE(t.hits, 0) DESC, RANDOM()
+                    ORDER BY COALESCE(t.hits, 0) DESC, COALESCE(n.ivas_pos, 2000000000), n.added_at, n.number
                     LIMIT 1
                     """,
                     (f"%{service_name.lower()}%", cutoff_30m, user_id),
@@ -1701,7 +1703,7 @@ class BotDatabase:
                           SELECT 1 FROM user_number_history h
                           WHERE h.user_id = ? AND h.number = n.number
                       )
-                    ORDER BY RANDOM()
+                    ORDER BY COALESCE(n.ivas_pos, 2000000000), n.added_at, n.number
                     LIMIT 1
                     """,
                     (user_id,),
@@ -1744,7 +1746,12 @@ class BotDatabase:
             return []
         now = int(time.time())
         out = []
-        with self._connect() as conn:
+        # IVASSerial: claims are serialized so two users tapping at the
+        # same moment take serial 1 and 2, never both miss.
+        _lk = getattr(type(self), "_ivas_claim_lock", None)
+        if _lk is None:
+            _lk = type(self)._ivas_claim_lock = threading.Lock()
+        with _lk, self._connect() as conn:
             self._release_current_for_user(conn, user_id, watch=True)
             placeholders = ",".join("?" for _ in names)
             rows = conn.execute(
@@ -1755,9 +1762,11 @@ class BotDatabase:
                   AND LOWER(n.range_name) IN ({placeholders})
                   AND NOT EXISTS (SELECT 1 FROM user_number_history h
                                   WHERE h.user_id = ? AND h.number = n.number)
-                ORDER BY RANDOM() LIMIT ?
+                ORDER BY COALESCE(n.ivas_pos, 2000000000), n.added_at,
+                         n.number
+                LIMIT ?
                 """,
-                [n.lower() for n in names] + [user_id, want * 3],
+                [n.lower() for n in names] + [user_id, want + 60],
             ).fetchall()
             for row in rows:
                 if len(out) >= want:
@@ -1965,6 +1974,16 @@ class BotDatabase:
         rows are preserved. Returns (stock_total, new_count, stale)."""
         now = int(time.time())
         seen = {}
+        # IVASSerial (Prime 2026-12-26): items arrive in the IVAS API
+        # list order (page 1 first). That order is the serial users get
+        # numbers in: position 1 first, then 2, 3... A number keeps the
+        # position it has in the latest fetch, so the bot always follows
+        # the current website list. First occurrence wins on duplicates.
+        pos_of = {}
+        for item in items:
+            _c = self._digits(item[0])
+            if len(_c) >= 7 and _c not in pos_of:
+                pos_of[_c] = len(pos_of) + 1
         for item in items:
             number = item[0]
             range_name = item[1] if len(item) > 1 else "Unknown"
@@ -2027,6 +2046,9 @@ class BotDatabase:
                             WHEN numbers.status IN ('removed', 'available')
                             THEN excluded.added_at ELSE numbers.added_at END
                     """, (clean, rng, target, now, 1 if has_hist else 0))
+                conn.execute(
+                    "UPDATE numbers SET ivas_pos = ? WHERE number = ?",
+                    (pos_of.get(clean), clean))
             # Partial fetch (authoritative=False): fetched new stock
             # enters, but nothing is removed — removal needs the
             # complete panel list (Prime 2026-12-25).
