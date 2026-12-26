@@ -1499,8 +1499,52 @@ async def lifespan(app: FastAPI):
         # (429/hang here made every button dead, 2026-12-22).
         bot._schedule_miniapp_menu_button()
 
+        # NoDataLoss 2026-12-26: with Supabase, decide restart-vs-crash from
+        # instance markers (old instance writes clean_shutdown_for=<its id>
+        # after its final flush), then merge whatever the old instance pushed
+        # after our restore. Without Supabase: legacy local flag.
+        if getattr(db, "_is_pg", False):
+            _prev = dict(getattr(db, "prev_runtime", {}) or {})
+            await asyncio.to_thread(db.pg_set_runtime, {
+                "bot_started_id": db.instance_id, "bot_running": "1"})
+
+            async def _handover() -> None:
+                prev_id = _prev.get("bot_started_id", "")
+                legacy_running = _prev.get("bot_running", "0") == "1"
+                label = ""
+                if prev_id:
+                    clean = _prev.get("clean_shutdown_for", "") == prev_id
+                    waited = 0.0
+                    while not clean and waited < 90.0 and not stop_event.is_set():
+                        await asyncio.sleep(3.0)
+                        waited += 3.0
+                        got = await asyncio.to_thread(db.pg_get_runtime, "clean_shutdown_for")
+                        clean = (got == prev_id)
+                    label = ("Restarted After Update / Restart" if clean
+                             else "Recovered After Unexpected Stop / Crash")
+                elif legacy_running:
+                    # Previous version had no markers: give its last pushes
+                    # time to land, never call a normal deploy a crash.
+                    await asyncio.sleep(20.0)
+                    label = "Restarted After Update / Restart"
+                # wait for restore if it is still running in background
+                for _ in range(60):
+                    if getattr(db, "_restore_complete", True):
+                        break
+                    await asyncio.sleep(2.0)
+                info = await asyncio.to_thread(db.handover_catchup)
+                logger.info("[sync] handover catch-up: %s", info)
+                # Old instance may have flipped bot_running to 0 at its exit.
+                await asyncio.to_thread(db.pg_set_runtime, {
+                    "bot_started_id": db.instance_id, "bot_running": "1"})
+                if label:
+                    try:
+                        await asyncio.wait_for(bot.send_full_report(reason=label), timeout=30.0)
+                    except Exception as exc:
+                        logger.warning("Failed to send startup report: %s", exc)
+            asyncio.create_task(_handover())
         # If previous run was killed abruptly without clean shutdown, notify admins on startup
-        if db.get_setting("bot_running", "0") == "1":
+        elif db.get_setting("bot_running", "0") == "1":
             async def _recovery_report() -> None:
                 try:
                     await asyncio.wait_for(
@@ -1587,19 +1631,26 @@ async def lifespan(app: FastAPI):
             yield
         finally:
             stop_event.set()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, stex_task, voltx_task, hot_post_task, railway_task ):
+            _all_tasks = (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, stex_task, voltx_task, hot_post_task, railway_task )
+            for task in _all_tasks:
                 task.cancel()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, stex_task, voltx_task, hot_post_task, railway_task ):
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                except Exception as exc:
-                    crash_error = crash_error or repr(exc)
+            # Bounded: shutdown time goes to saving data first.
+            _done, _ = await asyncio.wait(_all_tasks, timeout=3.0)
+            for task in _done:
+                if not task.cancelled() and task.exception() is not None:
+                    crash_error = crash_error or repr(task.exception())
+            # NoDataLoss: final blocking push of every unsaved code/balance/
+            # history row to Supabase BEFORE the report (Railway may SIGKILL
+            # right after SIGTERM unless RAILWAY_DEPLOYMENT_DRAINING_SECONDS).
+            try:
+                _flushed = await asyncio.wait_for(asyncio.to_thread(db.final_flush, 8.0), timeout=10.0)
+                logger.info("[sync] final flush on shutdown: %s", "OK" if _flushed else "INCOMPLETE")
+            except Exception as exc:
+                logger.warning("Final Supabase flush failed: %s", type(exc).__name__)
 
             reason = "Bot Crashed" if crash_error else "Bot Stopped / Shutdown"
             try:
-                await bot.send_full_report(reason=reason, error_detail=crash_error)
+                await asyncio.wait_for(bot.send_full_report(reason=reason, error_detail=crash_error), timeout=10.0)
             except Exception as exc:
                 logger.warning("Failed to send shutdown/crash report: %s", exc)
             db.set_setting("bot_running", "0")

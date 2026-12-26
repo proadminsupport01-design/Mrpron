@@ -145,6 +145,8 @@ _VAR_AUTO_NAMES = frozenset({
 # RAILWAY_* names Prime himself sets: editable like normal variables.
 _VAR_USER_RAILWAY = frozenset({
     "RAILWAY_TOKEN", "RAILWAY_API_TOKEN", "RAILWAY_CREDIT_TOTAL",
+    # Shutdown save time (SIGTERM->SIGKILL); Railway default 0s.
+    "RAILWAY_DEPLOYMENT_DRAINING_SECONDS",
 })
 _VAR_KNOWN_ENV = (
     "TELEGRAM_BOT_TOKEN", "ADMIN_IDS", "DATABASE_URL", "MK_API_KEY",
@@ -7535,7 +7537,7 @@ class TelegramBotHandler:
                     note=("❌ <b>Invalid name.</b> Use letters, numbers and _ "
                           "only, starting with a letter or _."))
                 return
-            if name == "PORT" or name.startswith("RAILWAY_"):
+            if name == "PORT" or (name.startswith("RAILWAY_") and name not in _VAR_USER_RAILWAY):
                 await self._prompt_var_name(
                     chat_id, user_id, panel_msg, page=page,
                     note=("❌ <b>Reserved name.</b> PORT and RAILWAY_* variables "

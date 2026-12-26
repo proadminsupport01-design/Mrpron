@@ -112,6 +112,19 @@ _PROTECTED_TABLES = {
     "deliveries", "seen_sms_ids", "user_number_history", "mk_requests",
     "settings",
 }
+# NoDataLoss 2026-12-26: runtime/handover keys never go through the generic
+# settings push/restore (each instance writes them directly).
+_RUNTIME_KEYS = {"bot_running", "bot_started_id", "clean_shutdown_for", "clean_shutdown_at"}
+# Critical (user code/balance/history): fast write-through loop ~1.5s.
+_CRITICAL_TABLES = _PROTECTED_TABLES
+# Append-style tables: push only NEW local rows (rowid watermark), not the
+# whole table every cycle (149k messages full diff made the push lag).
+_INCR_TABLES = {"messages", "radar_hits", "user_logs", "deliveries",
+                "seen_sms_ids", "user_number_history", "mk_requests"}
+_TIME_COLS = {"messages": "created_at", "radar_hits": "created_at",
+              "user_logs": "created_at", "deliveries": "received_at",
+              "seen_sms_ids": "seen_at", "withdraw_requests": "created_at"}
+_PUSH_BATCH = 1000
 _NATURAL_KEYS = {
     "messages": ("number", "otp", "message", "created_at", "user_id"),
     "user_logs": ("user_id", "action", "created_at"),
@@ -141,8 +154,12 @@ class _LocalConn:
 
     def _mark(self, sql: str) -> None:
         m = re.search(r"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\s+(\w+)", sql, re.IGNORECASE)
-        if m and m.group(1) in _SYNC_TABLES and not getattr(self._owner,'_suppress_dirty',False):
-            self._owner._dirty_tables.add(m.group(1))
+        if m and m.group(1) in _SYNC_TABLES:
+            if getattr(self._owner, '_restore_running', False) and \
+                    threading.get_ident() != getattr(self._owner, '_restore_thread_ident', None):
+                self._owner._live_writes_during_restore += 1
+            if not getattr(self._owner,'_suppress_dirty',False):
+                self._owner._dirty_tables.add(m.group(1))
 
     def execute(self, sql: str, params: Any = ()) -> Any:
         self._mark(sql)
@@ -193,7 +210,26 @@ class BotDatabase:
         self._enabled_ranges_cache: tuple[float, set[str]] | None = None
         self._balance_cache: dict[int, tuple[float, float]] = {}
         self._dirty_tables: set[str] = set()
-        self._restore_complete: bool = not bool(database_url)
+        # BUG fixed 2026-12-26: was `not bool(database_url)` (the PARAMETER,
+        # always None from app.py) -> restore counted complete from boot, so a
+        # timed-out restore never retried and pushes ran on partial data.
+        self._restore_complete: bool = not self._is_pg
+        self._push_lock = threading.Lock()
+        self._dirty_lock = threading.Lock()
+        self._wm: dict[str, int] = {}
+        self._wm_ready: bool = False
+        self._live_writes_during_restore: int = 0
+        self._restore_thread_ident: int | None = None
+        self.instance_id: str = (os.getenv("RAILWAY_DEPLOYMENT_ID", "").strip()[:24] or "i") + "-" + hashlib.sha1(
+            f"{time.time()}-{os.getpid()}-{id(self)}".encode()).hexdigest()[:10]
+        self.prev_runtime: dict[str, str] = {}
+        # Handover: users/settings push waits until the previous instance's
+        # final data is merged (delta), so two containers never overwrite
+        # each other's balances during a Railway deploy.
+        self.handover_done: bool = not self._is_pg
+        self._restore_snapshot_users: dict[int, float] = {}
+        self._restore_snapshot_earned: dict[str, float] = {}
+        self._restore_started_at: int = int(time.time())
         self._suppress_dirty: bool = True
         self._restore_running: bool = False
         self.last_sync_at: int = 0
@@ -234,6 +270,7 @@ class BotDatabase:
         self._dirty_tables.clear()
         if self._is_pg:
             threading.Thread(target=self._sync_loop, daemon=True).start()
+            threading.Thread(target=self._fast_sync_loop, daemon=True).start()
 
     def _pg_connect(self) -> Any:
         return _PgConnWrapper(self._pg_pool)
@@ -244,9 +281,20 @@ class BotDatabase:
         if not self._is_pg or getattr(self,'_restore_running',False):
             return
         self._restore_running=True
+        self._restore_thread_ident = threading.get_ident()
+        self._live_writes_during_restore = 0
+        self._restore_started_at = int(time.time())
+        _w0 = self._local_max_rowids()
         try:
             with self._pg_connect() as pg:
                 self._ensure_pg_tables(pg)
+                try:
+                    self.prev_runtime = {
+                        str(r["key"]): str(r["value"]) for r in pg.execute(
+                            "SELECT key, value FROM settings WHERE key IN "
+                            "('bot_running','bot_started_id','clean_shutdown_for','clean_shutdown_at')").fetchall()}
+                except Exception:
+                    self.prev_runtime = {}
                 # Supabase ekdom khali hole local tai asol (first migration),
                 # local muche felbo na. Settings thaklei Supabase source of truth.
                 try:
@@ -259,8 +307,25 @@ class BotDatabase:
                     _msg_rows = []
                 if not _settings_rows and not _user_rows and not _msg_rows:
                     print("[sync] Supabase khali, local data rekhe dilam", flush=True)
+                    self._init_watermarks({}, full=True)
                     self._restore_complete=True
                     return
+                # Snapshot remote balances/earnings at restore: handover
+                # catch-up later adds only what the OLD instance pushed after
+                # this moment (delta), never max/overwrite.
+                try:
+                    self._restore_snapshot_users = {
+                        int(r["user_id"]): float(r["balance_bdt"] or 0)
+                        for r in pg.execute("SELECT user_id, balance_bdt FROM users").fetchall()}
+                    self._restore_snapshot_earned = {}
+                    for r in _settings_rows:
+                        if str(r["key"]).startswith("total_earned"):
+                            try:
+                                self._restore_snapshot_earned[str(r["key"])] = float(r["value"])
+                            except (TypeError, ValueError):
+                                pass
+                except Exception:
+                    pass
                 _prio=['settings','enabled_services','enabled_ranges','enabled_service_ranges','hidden_services','hidden_ranges','custom_ranges','dynamic_ranges','custom_user_rates','users']
                 _order=_prio+[t for t in _SYNC_TABLES if t not in _prio]
                 _failed=[]
@@ -309,8 +374,19 @@ class BotDatabase:
             except Exception:
                 pass
             if not _failed:
+                # Rows restored from Supabase need no push back. If the live
+                # bot wrote during restore, fall back to the pre-restore
+                # watermark (dedupe by key handles restored rows).
+                if self._live_writes_during_restore == 0:
+                    self._init_watermarks(self._local_max_rowids(), full=False)
+                else:
+                    self._init_watermarks(_w0, full=False)
                 self._restore_complete=True
-            self._dirty_tables.clear()
+            with self._dirty_lock:
+                _keep = {t for t in self._dirty_tables if t in _CRITICAL_TABLES} \
+                    if self._live_writes_during_restore else set()
+                self._dirty_tables.clear()
+                self._dirty_tables.update(_keep)
             self._settings_cache.clear()
             self._enabled_services_cache = None
             self._enabled_ranges_cache = None
@@ -319,6 +395,39 @@ class BotDatabase:
             print(f"[sync] restore failed: {exc}", flush=True)
         finally:
             self._restore_running=False
+            self._restore_thread_ident = None
+
+    # ---------------- NoDataLoss helpers (2026-12-26) ----------------
+    def _local_max_rowids(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        try:
+            with self._connect() as conn:
+                for t in _INCR_TABLES:
+                    try:
+                        out[t] = int(conn.execute(f"SELECT COALESCE(MAX(rowid),0) FROM {t}").fetchone()[0] or 0)
+                    except Exception:
+                        out[t] = 0
+        except Exception:
+            pass
+        return out
+
+    def _init_watermarks(self, marks: dict[str, int], full: bool) -> None:
+        for t in _INCR_TABLES:
+            self._wm[t] = 0 if full else int(marks.get(t, 0))
+        self._wm_ready = True
+
+    def _take_dirty(self, tables: set[str] | None) -> list[str]:
+        with self._dirty_lock:
+            if tables is None:
+                got = list(self._dirty_tables)
+            else:
+                got = [t for t in self._dirty_tables if t in tables]
+            if not self.handover_done:
+                # users/settings wait for handover merge (kept dirty).
+                got = [t for t in got if t not in ("users", "settings")]
+            for t in got:
+                self._dirty_tables.discard(t)
+        return got
 
     @staticmethod
     def _nat_key(table: str, row: Any) -> tuple:
@@ -351,6 +460,8 @@ class BotDatabase:
             return
         if table == "settings":
             for r in rows:
+                if str(r["key"]) in _RUNTIME_KEYS:
+                    continue
                 cur = conn.execute("SELECT value FROM settings WHERE key=?", (r["key"],)).fetchone()
                 if cur is None:
                     conn.execute("INSERT OR IGNORE INTO settings (key,value) VALUES (?,?)",
@@ -405,6 +516,12 @@ class BotDatabase:
             "created_at INTEGER NOT NULL DEFAULT 0, "
             "UNIQUE (service_name, country, range_code, provider))"
         )
+        # Time-window lookups for incremental push / handover catch-up.
+        for _t, _c in _TIME_COLS.items():
+            try:
+                pg.execute(f"CREATE INDEX IF NOT EXISTS idx_nd_{_t}_{_c} ON {_t} ({_c})")
+            except Exception as exc:
+                print(f"[sync] index {_t}: {exc}", flush=True)
         # Local e notun column thakle Supabase eo baniye nao, naile sync atke jay
         for table in _SYNC_TABLES:
             try:
@@ -423,7 +540,52 @@ class BotDatabase:
             except Exception as exc:
                 print(f"[sync] column check {table}: {exc}", flush=True)
 
+    def _push_incremental(self, pg: Any, table: str) -> None:
+        """Push only local rows newer than the watermark (rowid). Natural-key
+        tables dedupe against remote rows in the batch's time window only."""
+        while True:
+            wm = int(self._wm.get(table, 0))
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"SELECT rowid AS _rid, * FROM {table} WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                    (wm, _PUSH_BATCH)).fetchall()
+            if not rows:
+                return
+            cols = [c for c in rows[0].keys() if c != "_rid"]
+            top = int(rows[-1]["_rid"])
+            if table in _NATURAL_KEYS:
+                tcol = _TIME_COLS.get(table, "created_at")
+                lo = min(int(r[tcol] or 0) for r in rows)
+                hi = max(int(r[tcol] or 0) for r in rows)
+                kc = ",".join(_NATURAL_KEYS[table])
+                remote_keys = {self._nat_key(table, x) for x in pg.execute(
+                    f"SELECT {kc} FROM {table} WHERE {tcol} >= ? AND {tcol} <= ?", (lo, hi)).fetchall()}
+                ins_cols = [c for c in cols if c != "id"]
+                ph = ",".join("?" * len(ins_cols))
+                seen: set = set()
+                todo = []
+                for r in rows:
+                    k = self._nat_key(table, r)
+                    if k in remote_keys or k in seen:
+                        continue
+                    seen.add(k)
+                    todo.append(tuple(r[c] for c in ins_cols))
+                if todo:
+                    pg.executemany(f"INSERT INTO {table} ({','.join(ins_cols)}) VALUES ({ph})", todo)
+            else:
+                ph = ",".join("?" * len(cols))
+                pg.executemany(
+                    f"INSERT INTO {table} ({','.join(cols)}) VALUES ({ph}) ON CONFLICT DO NOTHING",
+                    [tuple(r[c] for c in cols) for r in rows])
+            # Advance only after the batch landed in Supabase.
+            self._wm[table] = max(int(self._wm.get(table, 0)), top)
+            if len(rows) < _PUSH_BATCH:
+                return
+
     def _push_protected_table(self, pg: Any, table: str) -> None:
+        if table in _INCR_TABLES and self._wm_ready:
+            self._push_incremental(pg, table)
+            return
         with self._connect() as conn:
             rows = conn.execute(f"SELECT * FROM {table}").fetchall()
         if not rows:
@@ -447,6 +609,8 @@ class BotDatabase:
         if table == "settings":
             remote = {str(r["key"]): r["value"] for r in pg.execute("SELECT key, value FROM settings").fetchall()}
             for r in rows:
+                if str(r["key"]) in _RUNTIME_KEYS:
+                    continue
                 val = r["value"]
                 if str(r["key"]).startswith("total_earned") and str(r["key"]) in remote:
                     try:
@@ -481,13 +645,31 @@ class BotDatabase:
             f"INSERT INTO {table} ({','.join(cols)}) VALUES ({ph}) ON CONFLICT DO NOTHING",
             [tuple(r[c] for c in cols) for r in rows])
 
-    def _push_to_supabase(self) -> None:
+    def _push_to_supabase(self, only: set[str] | None = None, exclude: set[str] | None = None,
+                          lock_timeout: float = -1) -> None:
         if not self._is_pg or not self._dirty_tables:
             return
         if not getattr(self,'_restore_complete',False):
             return  # restore sesh na hole push korle khali local PG er ON row muche dibe
-        tables = list(self._dirty_tables)
-        self._dirty_tables.clear()
+        if not self._push_lock.acquire(timeout=lock_timeout):
+            return
+        try:
+            self._push_to_supabase_locked(only, exclude)
+        finally:
+            self._push_lock.release()
+
+    def _push_to_supabase_locked(self, only: set[str] | None, exclude: set[str] | None) -> None:
+        tables = self._take_dirty(only)
+        if exclude:
+            back = [t for t in tables if t in exclude]
+            tables = [t for t in tables if t not in exclude]
+            if back:
+                with self._dirty_lock:
+                    self._dirty_tables.update(back)
+        # Critical (user code/balance/history) first.
+        tables.sort(key=lambda t: 0 if t in _CRITICAL_TABLES else 1)
+        if not tables:
+            return
         self.sync_pending = True
         failed: list[str] = []
         try:
@@ -520,7 +702,10 @@ class BotDatabase:
             self.sync_error = f"connect: {exc}"[:180]
             failed = tables
         if failed:
-            self._dirty_tables.update(failed)
+            with self._dirty_lock:
+                self._dirty_tables.update(failed)
+            self.sync_pending = True
+        elif self._dirty_tables:
             self.sync_pending = True
         else:
             self.last_sync_at = int(time.time())
@@ -536,7 +721,156 @@ class BotDatabase:
                 # Dirty clear na: restore er majhe asha notun code/balance
                 # merge e thakbe, restore complete hole push hobe.
                 continue
-            self._push_to_supabase()
+            # Non-critical tables (numbers/ranges/ON-OFF) every 5s.
+            self._push_to_supabase(exclude=_CRITICAL_TABLES)
+
+    def _fast_sync_loop(self) -> None:
+        """Write-through for user codes/balances/history: ~1.5s after a
+        change it is in Supabase. Background thread, clicks stay local."""
+        while True:
+            time.sleep(1.5)
+            if not getattr(self, '_restore_complete', True):
+                continue
+            try:
+                self._push_to_supabase(only=_CRITICAL_TABLES)
+            except Exception as exc:  # never kill the loop
+                print(f"[sync] fast push error: {exc}", flush=True)
+
+    # ---------------- runtime markers / shutdown / handover ----------------
+    def pg_set_runtime(self, values: dict[str, str]) -> bool:
+        if not self._is_pg:
+            return False
+        try:
+            with self._pg_connect() as pg:
+                for k, v in values.items():
+                    pg.execute("INSERT INTO settings (key, value) VALUES (?,?) "
+                               "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value", (k, str(v)))
+            return True
+        except Exception as exc:
+            print(f"[sync] runtime write failed: {exc}", flush=True)
+            return False
+
+    def pg_get_runtime(self, key: str) -> str | None:
+        if not self._is_pg:
+            return None
+        try:
+            with self._pg_connect() as pg:
+                row = pg.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            return None if row is None else str(row["value"])
+        except Exception:
+            return None
+
+    def final_flush(self, timeout: float = 8.0) -> bool:
+        """Shutdown: push EVERY dirty table (critical first) then mark this
+        instance cleanly stopped. Returns True if everything landed."""
+        if not self._is_pg:
+            return True
+        deadline = time.monotonic() + max(1.0, timeout)
+        if not self._restore_complete:
+            print("[sync] final flush skipped: restore not complete", flush=True)
+            return False
+        self.handover_done = True  # shutting down: nothing left to wait for
+        ok = True
+        for attempt in range(3):
+            left = deadline - time.monotonic()
+            if left <= 0.3:
+                ok = False
+                break
+            self._push_to_supabase(only=_CRITICAL_TABLES, lock_timeout=left)
+            left = deadline - time.monotonic()
+            if left > 0.3:
+                self._push_to_supabase(lock_timeout=left)
+            if not self._dirty_tables:
+                break
+        if self._dirty_tables:
+            ok = False
+        marked = self.pg_set_runtime({
+            "bot_running": "0", "clean_shutdown_for": self.instance_id,
+            "clean_shutdown_at": str(int(time.time()))})
+        print(f"[sync] final flush {'OK' if ok else 'INCOMPLETE'}, marker {'OK' if marked else 'FAILED'}", flush=True)
+        return ok and marked
+
+    def handover_catchup(self) -> dict[str, Any]:
+        """After the previous instance stopped: pull what it pushed after our
+        restore (codes/history union-merge, balances/earnings as delta) so a
+        deploy never loses or doubles user data. Then allow users/settings push."""
+        info: dict[str, Any] = {"ok": False, "users": 0, "rows": 0}
+        if not self._is_pg:
+            self.handover_done = True
+            info["ok"] = True
+            return info
+        if not self._restore_complete:
+            return info
+        since = int(self._restore_started_at) - 900
+        try:
+            with self._pg_connect() as pg:
+                remote_users = pg.execute("SELECT * FROM users").fetchall()
+                remote_earned = {str(r["key"]): r["value"] for r in pg.execute(
+                    "SELECT key, value FROM settings").fetchall()
+                    if str(r["key"]).startswith("total_earned")}
+                pulled: dict[str, list] = {}
+                for t in ("messages", "radar_hits", "user_logs", "deliveries",
+                          "seen_sms_ids", "withdraw_requests"):
+                    tc = _TIME_COLS[t]
+                    pulled[t] = pg.execute(f"SELECT * FROM {t} WHERE {tc} >= ?", (since,)).fetchall()
+                for t in ("user_number_history", "mk_requests"):
+                    pulled[t] = pg.execute(f"SELECT * FROM {t}").fetchall()
+            with self._connect() as conn:
+                for t, rows in pulled.items():
+                    if not rows:
+                        continue
+                    local_cols = [r[1] for r in conn.execute(f"PRAGMA table_info({t})").fetchall()]
+                    before = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                    self._merge_restore_rows(conn, t, rows, local_cols)
+                    info["rows"] += int(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]) - int(before)
+                snap = self._restore_snapshot_users
+                for r in remote_users:
+                    uid = int(r["user_id"])
+                    rb = float(r["balance_bdt"] or 0)
+                    cur = conn.execute("SELECT balance_bdt FROM users WHERE user_id=?", (uid,)).fetchone()
+                    if cur is None:
+                        cols = [c for c in r.keys()]
+                        lc = [x[1] for x in conn.execute("PRAGMA table_info(users)").fetchall()]
+                        cols = [c for c in cols if c in lc]
+                        conn.execute(f"INSERT OR IGNORE INTO users ({','.join(cols)}) VALUES ({','.join('?'*len(cols))})",
+                                     tuple(r[c] for c in cols))
+                        info["users"] += 1
+                        continue
+                    delta = round(rb - float(snap.get(uid, rb)), 4)
+                    if abs(delta) >= 0.0001:
+                        conn.execute("UPDATE users SET balance_bdt=ROUND(balance_bdt + ?, 4) WHERE user_id=?",
+                                     (delta, uid))
+                        info["users"] += 1
+                for k, v in remote_earned.items():
+                    try:
+                        rv = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    base = self._restore_snapshot_earned.get(k)
+                    if base is None:
+                        continue
+                    d = rv - base
+                    if abs(d) >= 0.00001:
+                        cur = conn.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()
+                        try:
+                            lv = float(cur["value"]) if cur else 0.0
+                        except (TypeError, ValueError):
+                            lv = 0.0
+                        conn.execute("INSERT INTO settings (key, value) VALUES (?,?) "
+                                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                     (k, str(round(lv + d, 6))))
+            self._balance_cache.clear()
+            self._settings_cache.pop("total_earned_bdt", None)
+            self._settings_cache.pop("total_earned_usd", None)
+            info["ok"] = True
+        except Exception as exc:
+            print(f"[sync] handover catch-up failed: {exc}", flush=True)
+            info["error"] = str(exc)[:160]
+        # Rows merged in now already exist remotely: watermark-dedupe handles them.
+        self.handover_done = True
+        with self._dirty_lock:
+            self._dirty_tables.update({"users", "settings"})
+        return info
 
     def _connect(self) -> Any:
         # Speed: bot shobshomoy local SQLite e chole (instant click),
