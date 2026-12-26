@@ -1148,6 +1148,11 @@ async def _hot_post_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> 
             pass
 
 
+STEX_PENDING_POLL = 1.0      # seconds between STEX /success-otp checks while numbers wait
+STEX_CONSOLE_INTERVAL = 4.5  # STEX /console (group feed) pace, background only
+STEX_HTTP_TIMEOUT = 8.0      # a hung STEX request cannot stall code checks for 20s
+
+
 async def _2oo9_console_loop(
     bot: TelegramBotHandler,
     stop_event: asyncio.Event,
@@ -1157,7 +1162,7 @@ async def _2oo9_console_loop(
     sync_fn,
     number_getter=None,
 ) -> None:
-    """Poll a 2oo9 provider (StexSMS / VoltxSMS) /success-otp & /console every 4.5s,
+    """Poll a 2oo9 provider (StexSMS / VoltxSMS) /success-otp (~1s while numbers wait) & /console,
     and refresh /liveaccess ranges in the background every 60s."""
     import time as _time
 
@@ -1168,9 +1173,21 @@ async def _2oo9_console_loop(
     unmatched_logged: set[str] = set()
     pending_console = None
     provider_reqs: list = []
+    stex_last_console = -1e9
+    stex_prev_con = None
+    stex_pause_until = 0.0
 
     while not stop_event.is_set():
         had_timeout = False
+        if provider_key == "stex":
+            _now_p = asyncio.get_running_loop().time()
+            if _now_p < stex_pause_until:
+                # STEX 429 Retry-After: no STEX requests until it ends.
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=stex_pause_until - _now_p)
+                except asyncio.TimeoutError:
+                    pass
+                continue
         console_on = bool(enabled_getter())
         number_on = bool(number_getter()) if number_getter else console_on
         if console_on or number_on:
@@ -1191,6 +1208,26 @@ async def _2oo9_console_loop(
                 con_res = None
                 # console processed next loop via background task result cache
                 pending_console = con_task
+            elif provider_reqs and provider_key == "stex":
+                # STEXFastCode 2026-12-26: pending user codes must not wait
+                # for the big global /console feed. success-otp alone, short
+                # timeout, every ~1s; console runs in background at most one
+                # in flight and only every 4.5s (group feed only).
+                if console_on and (pending_console is None or pending_console.done()) \
+                        and (now_m - stex_last_console) >= STEX_CONSOLE_INTERVAL:
+                    if pending_console is not None and pending_console.done():
+                        con_done = pending_console
+                        pending_console = None
+                        try:
+                            stex_prev_con = con_done.exception() or con_done.result()
+                        except asyncio.CancelledError:
+                            stex_prev_con = None
+                    stex_last_console = now_m
+                    pending_console = asyncio.create_task(api_client.console(timeout=STEX_HTTP_TIMEOUT))
+                try: succ_res = await api_client.success_otp(timeout=STEX_HTTP_TIMEOUT)
+                except Exception as exc: succ_res = exc
+                con_res = stex_prev_con
+                stex_prev_con = None
             elif provider_reqs and console_on:
                 succ_res, con_res = await asyncio.gather(
                     api_client.success_otp(), api_client.console(), return_exceptions=True)
@@ -1204,6 +1241,12 @@ async def _2oo9_console_loop(
                 except Exception as exc: con_res = exc
             else:
                 succ_res = con_res = None
+            for _res429 in (succ_res, con_res):
+                if (provider_key == "stex" and isinstance(_res429, StexSMSError)
+                        and _res429.status_code == 429):
+                    _ra = _res429.retry_after if _res429.retry_after else 10.0
+                    stex_pause_until = asyncio.get_running_loop().time() + min(max(_ra, 1.0), 120.0) + 0.5
+                    logger.warning("STEX 429: pausing STEX requests %.1fs (Retry-After)", _ra)
             if isinstance(succ_res, BaseException):
                 if isinstance(succ_res, StexSMSError):
                     if succ_res.status_code >= 500:
@@ -1388,6 +1431,10 @@ async def _2oo9_console_loop(
         try:
             if provider_key == "voltx":
                 delay = 3.0 if had_timeout else (1.0 if provider_reqs else 4.5)
+            elif provider_key == "stex":
+                # STEXFastCode: ~1s while any STEX number waits for a code
+                # (same platform/pace as Voltx, live since 2026-12-23).
+                delay = 3.0 if had_timeout else (STEX_PENDING_POLL if provider_reqs else 4.5)
             else:
                 delay = 12.0 if (enabled_getter() and had_timeout) else 4.5
             await asyncio.wait_for(stop_event.wait(), timeout=delay)

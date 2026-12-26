@@ -270,11 +270,187 @@ _GITHUB_API_BASE = "https://api.github.com"
 
 
 def _bot_update_env() -> dict[str, str]:
+    """Token + any repo hint available WITHOUT network (RepoAuto, Prime 2026-12-26).
+    No hardcoded owner: repo is '' until resolved by _resolve_bot_update_repo()."""
+    repo = os.getenv("GITHUB_REPO", "").strip()
+    source = "GITHUB_REPO variable" if repo else ""
+    rw_owner = os.getenv("RAILWAY_GIT_REPO_OWNER", "").strip()
+    rw_name = os.getenv("RAILWAY_GIT_REPO_NAME", "").strip()
+    rw_repo = f"{rw_owner}/{rw_name}" if rw_owner and rw_name else ""
+    if not repo and rw_repo:
+        repo, source = rw_repo, "Railway (auto)"
+    branch = os.getenv("GITHUB_BRANCH", "").strip()
+    if not branch and repo and rw_repo and repo.lower() == rw_repo.lower():
+        branch = os.getenv("RAILWAY_GIT_BRANCH", "").strip()
+    cached = _BOT_UPDATE_REPO_CACHE
+    if not repo and cached.get("repo"):
+        repo, source = cached["repo"], cached.get("source", "auto")
+        branch = branch or cached.get("branch", "")
     return {
         "token": os.getenv("GITHUB_TOKEN", "").strip(),
-        "repo": (os.getenv("GITHUB_REPO", "").strip() or "adminmithu/nmbt"),
-        "branch": (os.getenv("GITHUB_BRANCH", "").strip() or "main"),
+        "repo": repo,
+        "branch": branch,
+        "source": source,
+        "railway_repo": rw_repo,
     }
+
+
+# RepoAuto (Prime, 2026-12-26): Bot Update finds the GitHub repo itself, so a
+# GitHub/Railway account change needs only a new GITHUB_TOKEN. Order:
+#  1) GITHUB_REPO / GITHUB_BRANCH variables (manual override)
+#  2) Railway auto variables RAILWAY_GIT_REPO_OWNER / RAILWAY_GIT_REPO_NAME /
+#     RAILWAY_GIT_BRANCH (the repo this service actually deploys from)
+#  3) admin's saved pick (only when discovery had several matches)
+#  4) discovery: repos the token can access that contain bot_logic.py at root
+# Result is cached in memory; a 404 on upload clears it and resolves again.
+_BOT_UPDATE_REPO_CACHE: dict[str, str] = {}
+_BOT_UPDATE_SAVED_PICK_KEY = "bot_update_repo_pick"
+_BOT_UPDATE_DISCOVER_MAX_PAGES = 5
+_BOT_UPDATE_DISCOVER_MAX_CHECKS = 40
+_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def _github_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "MRPrimeNumberBot",
+    }
+
+
+async def _github_get(client: httpx.AsyncClient, token: str, url: str,
+                      params: dict[str, Any] | None = None) -> tuple[int, Any]:
+    resp = await client.get(url, params=params, headers=_github_headers(token), timeout=20.0)
+    try:
+        body = resp.json()
+    except Exception:
+        body = {}
+    return resp.status_code, body
+
+
+async def _github_repo_info(client, token: str, repo: str) -> tuple[int, dict[str, Any]]:
+    status, body = await _github_get(client, token, f"{_GITHUB_API_BASE}/repos/{repo}")
+    return status, (body if isinstance(body, dict) else {})
+
+
+async def _github_has_file(client, token: str, repo: str, path: str, ref: str) -> bool:
+    status, body = await _github_get(
+        client, token, f"{_GITHUB_API_BASE}/repos/{repo}/contents/{quote(path)}",
+        {"ref": ref} if ref else None)
+    return status == 200 and isinstance(body, dict) and body.get("type") == "file"
+
+
+def _bot_update_clear_cache() -> None:
+    _BOT_UPDATE_REPO_CACHE.clear()
+
+
+async def _resolve_bot_update_repo(
+    client: httpx.AsyncClient, saved_pick: str = "", force: bool = False
+) -> dict[str, Any]:
+    """Returns {"ok": bool, "repo", "branch", "source", "error", "candidates": [..]}.
+    The token is only ever placed in the Authorization header."""
+    env = _bot_update_env()
+    token = env["token"]
+    out: dict[str, Any] = {"ok": False, "repo": "", "branch": "", "source": "",
+                           "error": "", "candidates": []}
+    if not token:
+        out["error"] = "GITHUB_TOKEN is not set in Railway Variables."
+        return out
+    if force:
+        _bot_update_clear_cache()
+    elif _BOT_UPDATE_REPO_CACHE.get("repo") and _BOT_UPDATE_REPO_CACHE.get("branch"):
+        c = _BOT_UPDATE_REPO_CACHE
+        return {**out, "ok": True, "repo": c["repo"], "branch": c["branch"], "source": c.get("source", "")}
+    manual = os.getenv("GITHUB_REPO", "").strip()
+    rw_repo = env["railway_repo"]
+    branch_override = os.getenv("GITHUB_BRANCH", "").strip()
+
+    async def finish(repo: str, source: str, info: dict[str, Any]) -> dict[str, Any]:
+        branch = branch_override
+        if not branch and rw_repo and repo.lower() == rw_repo.lower():
+            branch = os.getenv("RAILWAY_GIT_BRANCH", "").strip()
+        if not branch:
+            branch = str(info.get("default_branch") or "") or "main"
+        full = str(info.get("full_name") or repo)
+        _BOT_UPDATE_REPO_CACHE.update({"repo": full, "branch": branch, "source": source})
+        return {**out, "ok": True, "repo": full, "branch": branch, "source": source}
+
+    try:
+        # 1) manual variable, 2) Railway auto source: these are authoritative.
+        for repo, source in ((manual, "GITHUB_REPO variable"), (rw_repo, "Railway (auto)")):
+            if not repo:
+                continue
+            if not _REPO_RE.fullmatch(repo):
+                out["error"] = f"{source} value is not valid. Use the format owner/repo."
+                return out
+            status, info = await _github_repo_info(client, token, repo)
+            if status == 200:
+                return await finish(repo, source, info)
+            if status == 401:
+                out["error"] = _github_error_text(401, info)
+                return out
+            out["error"] = (
+                f"The GitHub token cannot open <code>{html.escape(repo)}</code> "
+                f"(found by {source}, HTTP {status}).\n"
+                "Give the token access to this repo (Repository access → select it, "
+                "Contents: Read and write), or create the token from the GitHub account that owns it.")
+            return out
+        # 3) admin's saved pick from an earlier ambiguous discovery
+        pick = (saved_pick or "").strip()
+        if pick and _REPO_RE.fullmatch(pick):
+            status, info = await _github_repo_info(client, token, pick)
+            if status == 200 and await _github_has_file(
+                    client, token, pick, "bot_logic.py", str(info.get("default_branch") or "")):
+                return await finish(pick, "your saved choice", info)
+        # 4) discovery
+        repos: list[dict[str, Any]] = []
+        for page in range(1, _BOT_UPDATE_DISCOVER_MAX_PAGES + 1):
+            status, body = await _github_get(
+                client, token, f"{_GITHUB_API_BASE}/user/repos",
+                {"per_page": 100, "page": page, "sort": "pushed"})
+            if status != 200 or not isinstance(body, list):
+                if status in (401, 403):
+                    out["error"] = _github_error_text(status, body)
+                    return out
+                if page == 1:
+                    out["error"] = f"GitHub repo list could not be read (HTTP {status}). Please try again."
+                    return out
+                break
+            repos.extend(r for r in body if isinstance(r, dict))
+            if len(body) < 100:
+                break
+        candidates: list[dict[str, Any]] = []
+        checks = 0
+        for r in repos:
+            full = str(r.get("full_name") or "")
+            if not _REPO_RE.fullmatch(full) or r.get("archived"):
+                continue
+            perms = r.get("permissions") or {}
+            if perms and not (perms.get("push") or perms.get("admin")):
+                continue
+            if checks >= _BOT_UPDATE_DISCOVER_MAX_CHECKS:
+                break
+            checks += 1
+            ref = str(r.get("default_branch") or "")
+            if await _github_has_file(client, token, full, "bot_logic.py", ref):
+                has_app = await _github_has_file(client, token, full, "app.py", ref)
+                candidates.append({"repo": full, "info": r, "app": has_app})
+        if not candidates:
+            out["error"] = ("No GitHub repo with the bot files (bot_logic.py) was found for this token.\n"
+                            "Give the token access to the bot repo (Repository access → select it, "
+                            "Contents: Read and write).")
+            return out
+        best = [c for c in candidates if c["app"]] or candidates
+        if len(best) == 1:
+            return await finish(best[0]["repo"], "auto-detected", best[0]["info"])
+        out["candidates"] = [c["repo"] for c in best][:8]
+        out["error"] = "Several bot repos were found. Choose the one this bot deploys from."
+        return out
+    except Exception as exc:  # network etc.: never leak headers/token
+        logger.warning("GitHub repo detect failed: %s", type(exc).__name__)
+        out["error"] = "GitHub could not be reached. Please try again."
+        return out
 
 
 def _bot_update_validate_files(items: list[tuple[str, bytes]]) -> tuple[dict[str, bytes], str]:
@@ -380,9 +556,9 @@ def _github_error_text(status: int, payload: Any) -> str:
     if status == 401:
         return "GitHub token is wrong or expired. Create a new token and update GITHUB_TOKEN in Railway Variables."
     if status == 403:
-        return "GitHub refused the upload (403). The token needs Contents: Read and write permission for the nmbt repo only."
+        return "GitHub refused the upload (403). The token needs Contents: Read and write permission for the bot repo."
     if status == 404:
-        return "GitHub repo or branch not found (404). Check GITHUB_REPO / GITHUB_BRANCH and that the token can access the nmbt repo."
+        return "GitHub repo or branch not found (404). Check that the token can access the bot repo, or tap 🔄 Detect Repo Again."
     if status == 409:
         return "GitHub conflict (409): the branch changed during upload. Please send the file again."
     if status == 422:
@@ -393,20 +569,22 @@ def _github_error_text(status: int, payload: Any) -> str:
 async def _github_commit_files(
     client: httpx.AsyncClient, files: dict[str, bytes], token: str, repo: str, branch: str
 ) -> tuple[bool, str]:
+    ok, msg, _status = await _github_commit_files_status(client, files, token, repo, branch)
+    return ok, msg
+
+
+async def _github_commit_files_status(
+    client: httpx.AsyncClient, files: dict[str, bytes], token: str, repo: str, branch: str
+) -> tuple[bool, str, int]:
     """Commit all files to GitHub in ONE commit via the Git Data API.
-    Returns (ok, message). The token is only used in the auth header."""
+    Returns (ok, message, http_status). The token is only used in the auth header."""
     if not token:
-        return False, "GITHUB_TOKEN is not set in Railway Variables."
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo or ""):
-        return False, "GITHUB_REPO is not valid. Use the format owner/repo."
+        return False, "GITHUB_TOKEN is not set in Railway Variables.", 0
+    if not _REPO_RE.fullmatch(repo or ""):
+        return False, "GitHub repo is not valid. Use the format owner/repo.", 0
     if not branch or any(c in branch for c in " ~^:?*[\\") or ".." in branch:
-        return False, "GITHUB_BRANCH is not valid."
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "MRPrimeNumberBot",
-    }
+        return False, "GITHUB_BRANCH is not valid.", 0
+    headers = _github_headers(token)
     base = f"{_GITHUB_API_BASE}/repos/{repo}"
 
     async def call(method: str, url: str, payload: dict[str, Any] | None = None):
@@ -420,13 +598,13 @@ async def _github_commit_files(
     try:
         status, ref = await call("GET", f"{base}/git/ref/heads/{quote(branch, safe='/')}")
         if status != 200:
-            return False, _github_error_text(status, ref)
+            return False, _github_error_text(status, ref), status
         head_sha = str(((ref.get("object") or {}).get("sha")) or "")
         if not head_sha:
-            return False, "GitHub branch head could not be read."
+            return False, "GitHub branch head could not be read.", status
         status, head_commit = await call("GET", f"{base}/git/commits/{head_sha}")
         if status != 200:
-            return False, _github_error_text(status, head_commit)
+            return False, _github_error_text(status, head_commit), status
         base_tree = str(((head_commit.get("tree") or {}).get("sha")) or "")
         tree_items = []
         for name in sorted(files):
@@ -435,12 +613,12 @@ async def _github_commit_files(
                 "encoding": "base64",
             })
             if status not in (200, 201) or not blob.get("sha"):
-                return False, _github_error_text(status, blob)
+                return False, _github_error_text(status, blob), status
             tree_items.append({"path": name, "mode": "100644", "type": "blob", "sha": blob["sha"]})
         status, tree = await call("POST", f"{base}/git/trees",
                                   {"base_tree": base_tree, "tree": tree_items})
         if status not in (200, 201) or not tree.get("sha"):
-            return False, _github_error_text(status, tree)
+            return False, _github_error_text(status, tree), status
         when = datetime.datetime.now(BDT_TZ).strftime("%Y-%m-%d %I:%M %p BDT")
         status, commit = await call("POST", f"{base}/git/commits", {
             "message": f"Bot Update via MR Prime Number bot ({when}): " + ", ".join(sorted(files)),
@@ -448,15 +626,15 @@ async def _github_commit_files(
             "parents": [head_sha],
         })
         if status not in (200, 201) or not commit.get("sha"):
-            return False, _github_error_text(status, commit)
+            return False, _github_error_text(status, commit), status
         status, updated = await call("PATCH", f"{base}/git/refs/heads/{quote(branch, safe='/')}",
                                      {"sha": commit["sha"], "force": False})
         if status != 200:
-            return False, _github_error_text(status, updated)
-        return True, str(commit["sha"])[:7]
+            return False, _github_error_text(status, updated), status
+        return True, str(commit["sha"])[:7], status
     except Exception as exc:  # network etc.: never leak headers/token
         logger.warning("GitHub Bot Update upload failed: %s", type(exc).__name__)
-        return False, "GitHub could not be reached. Please try again."
+        return False, "GitHub could not be reached. Please try again.", 0
 
 _FAKE_NAME_POOLS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     (
@@ -1101,6 +1279,7 @@ class TelegramBotHandler:
         self._railway_log_tasks: dict[int, asyncio.Task[None]] = {}
         self._railway_metrics_tasks: dict[int, asyncio.Task[None]] = {}
         self._bot_update_pending: dict[int, dict[str, Any]] = {}
+        self._bot_update_candidates: dict[int, list[str]] = {}
         self._ai_last_reply: dict[int, float] = {}
         self._ai_key_pending: dict[int, dict[str, Any]] = {}
         self._ai_key_status_override: bool | None = None
@@ -7533,42 +7712,86 @@ class TelegramBotHandler:
             return True
         return False
 
-    # ---- Bot Update via GitHub (Prime, 2026-12-21) ----
-    def _bot_update_keyboard(self, confirm: bool = False) -> dict[str, Any]:
+    # ---- Bot Update via GitHub (Prime, 2026-12-21; RepoAuto 2026-12-26) ----
+    def _bot_update_keyboard(self, confirm: bool = False, detect: bool = False) -> dict[str, Any]:
         if confirm:
             return {"inline_keyboard": [[
                 {"text": "✅ Update Now", "callback_data": "botupdate_confirm", "style": "success"},
                 {"text": "❌ Cancel", "callback_data": "botupdate_cancel", "style": "danger"},
             ]]}
-        return {"inline_keyboard": [[
+        rows: list[list[dict[str, Any]]] = []
+        if detect:
+            rows.append([{"text": "🔄 Detect Repo Again", "callback_data": "botupdate_detect",
+                          "style": "primary"}])
+        rows.append([
             {"text": "❌ Cancel", "callback_data": "botupdate_cancel", "style": "danger"},
             {"text": "⬅️ Back to Admin", "callback_data": "botupdate_back", "style": "primary"},
-        ]]}
+        ])
+        return {"inline_keyboard": rows}
 
-    async def _send_bot_update_home(self, chat_id, user_id, message_id=None):
+    def _bot_update_saved_pick(self) -> str:
+        try:
+            return self.db.get_setting(_BOT_UPDATE_SAVED_PICK_KEY, "").strip()
+        except Exception:
+            return ""
+
+    async def _bot_update_resolve(self, force: bool = False) -> dict[str, Any]:
+        return await _resolve_bot_update_repo(self.client, self._bot_update_saved_pick(), force=force)
+
+    async def _send_bot_update_home(self, chat_id, user_id, message_id=None, force: bool = False):
         env = _bot_update_env()
         if not env["token"]:
             self._user_state.pop(user_id, None)
             text = (
                 "📤 <b>Bot Update</b>\n━━━━━━━━━━━━━━\n"
                 "⚠️ GitHub is not connected yet. One-time setup:\n\n"
-                "1. GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token\n"
-                "2. Repository access: <b>Only select repositories</b> → choose <b>nmbt</b> only\n"
-                "3. Permissions → Repository permissions → <b>Contents: Read and write</b>\n"
-                "4. Generate token and copy it\n"
-                "5. Railway → your bot service → Variables → add <code>GITHUB_TOKEN</code> = the token\n\n"
-                "Never send the token in chat. After adding it, the bot redeploys and Bot Update will work."
+                "1. Log in to the GitHub account that owns the bot repo\n"
+                "2. Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token\n"
+                "3. Repository access: <b>Only select repositories</b> → choose the bot repo\n"
+                "4. Permissions → Repository permissions → <b>Contents: Read and write</b>\n"
+                "5. Generate token and copy it\n"
+                "6. Railway → your bot service → Variables → add <code>GITHUB_TOKEN</code> = the token\n\n"
+                "The bot finds the repo by itself. Never send the token in chat."
             )
             await self._show(chat_id, text, self._bot_update_keyboard(), message_id)
+            return
+        self._user_state.pop(user_id, None)
+        cached = bool(_BOT_UPDATE_REPO_CACHE.get("repo")) and not force
+        if not cached:
+            shown = await self._show(
+                chat_id, "📤 <b>Bot Update</b>\n━━━━━━━━━━━━━━\n⏳ Finding your GitHub repo...",
+                {"inline_keyboard": []}, message_id)
+            if not message_id and isinstance(shown, dict):
+                message_id = shown.get("message_id") or (shown.get("result") or {}).get("message_id")
+        res = await self._bot_update_resolve(force=force)
+        if res["candidates"]:
+            self._bot_update_candidates[user_id] = list(res["candidates"])
+            rows = [[{"text": f"📁 {r}", "callback_data": f"botupdate_pick_{i}", "style": "primary"}]
+                    for i, r in enumerate(res["candidates"])]
+            rows.append([
+                {"text": "❌ Cancel", "callback_data": "botupdate_cancel", "style": "danger"},
+                {"text": "⬅️ Back to Admin", "callback_data": "botupdate_back", "style": "primary"},
+            ])
+            await self._show(chat_id,
+                             "📤 <b>Bot Update</b>\n━━━━━━━━━━━━━━\n"
+                             f"⚠️ {res['error']}", {"inline_keyboard": rows}, message_id)
+            return
+        if not res["ok"]:
+            await self._show(chat_id,
+                             "📤 <b>Bot Update</b>\n━━━━━━━━━━━━━━\n"
+                             f"❌ <b>GitHub repo not found.</b>\n{res['error']}",
+                             self._bot_update_keyboard(detect=True), message_id)
             return
         self._user_state[user_id] = "awaiting_bot_update"
         text = (
             "📤 <b>Bot Update</b>\n━━━━━━━━━━━━━━\n"
-            f"✅ GitHub connected: <code>{html.escape(env['repo'])}</code> ({html.escape(env['branch'])})\n\n"
+            f"✅ GitHub connected\n"
+            f"📁 Repo: <code>{html.escape(res['repo'])}</code> • {html.escape(res['branch'])}\n"
+            f"🔎 Found by: {html.escape(res['source'])}\n\n"
             "Send the update <b>zip</b> file, or a single <b>.py</b> file, here.\n"
             "The bot will check it first. Nothing uploads until you tap <b>✅ Update Now</b>."
         )
-        await self._show(chat_id, text, self._bot_update_keyboard(), message_id)
+        await self._show(chat_id, text, self._bot_update_keyboard(detect=True), message_id)
 
     async def _handle_bot_update_document(self, chat_id, user_id, document: dict[str, Any]):
         env = _bot_update_env()
@@ -7632,7 +7855,7 @@ class TelegramBotHandler:
             chat_id,
             "📤 <b>Bot Update</b>\n━━━━━━━━━━━━━━\n"
             f"✅ <b>File OK</b> — {len(files)} file(s) ready:\n{lines}\n\n"
-            f"Upload to GitHub <code>{html.escape(env['repo'])}</code> and deploy?",
+            f"Upload to GitHub <code>{html.escape(_BOT_UPDATE_REPO_CACHE.get('repo') or env['repo'] or 'auto')}</code> and deploy?",
             reply_markup=self._bot_update_keyboard(confirm=True))
 
     async def _bot_update_confirm(self, chat_id, user_id, message_id):
@@ -7651,8 +7874,21 @@ class TelegramBotHandler:
         await self._show(chat_id,
                          "📤 <b>Bot Update</b>\n━━━━━━━━━━━━━━\n⏳ Uploading to GitHub, please wait...",
                          {"inline_keyboard": []}, message_id)
-        ok, result = await _github_commit_files(
-            self.client, files, env["token"], env["repo"], env["branch"])
+        res = await self._bot_update_resolve()
+        if res["ok"]:
+            ok, result, status = await _github_commit_files_status(
+                self.client, files, env["token"], res["repo"], res["branch"])
+            if not ok and status == 404:
+                # Repo moved/renamed or token changed: detect again once and retry.
+                old_repo = (res["repo"], res["branch"])
+                res = await self._bot_update_resolve(force=True)
+                if res["ok"] and (res["repo"], res["branch"]) != old_repo:
+                    ok, result, status = await _github_commit_files_status(
+                        self.client, files, env["token"], res["repo"], res["branch"])
+        elif res["candidates"]:
+            ok, result = False, res["error"] + "\nOpen 📤 Bot Update again and choose the repo."
+        else:
+            ok, result = False, res["error"]
         if not ok:
             pending["committing"] = False
             pending["expires"] = time.monotonic() + _BOT_UPDATE_PENDING_SECONDS
@@ -7664,7 +7900,7 @@ class TelegramBotHandler:
         await self._show(
             chat_id,
             "📤 <b>Bot Update</b>\n━━━━━━━━━━━━━━\n"
-            f"✅ Uploaded to GitHub (commit <code>{html.escape(result)}</code>)\n"
+            f"✅ Uploaded to GitHub <code>{html.escape(res['repo'])}</code> • {html.escape(res['branch'])} (commit <code>{html.escape(result)}</code>)\n"
             "⏳ Deploying... you will get the ✅ Deploy Successful message here.",
             {"inline_keyboard": [[{"text": "⬅️ Back to Admin", "callback_data": "botupdate_back",
                                     "style": "primary"}]]},
@@ -12449,6 +12685,24 @@ class TelegramBotHandler:
                                                          "callback_data": "botupdate_back",
                                                          "style": "primary"}]]},
                                  message_id)
+                return
+            if data == "botupdate_detect":
+                await self.answer_callback(cb_id, "🔄 Detecting repo...")
+                await self._send_bot_update_home(chat_id, user_id, message_id, force=True)
+                return
+            if data.startswith("botupdate_pick_"):
+                cands = self._bot_update_candidates.get(user_id) or []
+                try:
+                    idx = int(data[len("botupdate_pick_"):])
+                    repo = cands[idx]
+                except (ValueError, IndexError):
+                    await self.answer_callback(cb_id, "⚠️ List expired, detecting again...")
+                    await self._send_bot_update_home(chat_id, user_id, message_id, force=True)
+                    return
+                self.db.set_setting(_BOT_UPDATE_SAVED_PICK_KEY, repo)
+                self._bot_update_candidates.pop(user_id, None)
+                await self.answer_callback(cb_id, f"✅ Repo set: {repo}")
+                await self._send_bot_update_home(chat_id, user_id, message_id, force=True)
                 return
             if data == "botupdate_confirm":
                 pending = self._bot_update_pending.get(user_id)

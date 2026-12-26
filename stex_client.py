@@ -15,10 +15,12 @@ DEFAULT_VOLTX_BASE_URL = "https://api.2oo9.cloud/MXS47FLFX0U/tnevs/@public/api"
 
 
 class StexSMSError(Exception):
-    def __init__(self, status_code: int, message: str, meta_code: int | None = None, provider: str = "StexSMS") -> None:
+    def __init__(self, status_code: int, message: str, meta_code: int | None = None, provider: str = "StexSMS",
+                 retry_after: float | None = None) -> None:
         self.status_code = status_code
         self.message = message
         self.meta_code = meta_code
+        self.retry_after = retry_after
         super().__init__(f"{provider} API error {status_code}: {message}")
 
 
@@ -61,6 +63,7 @@ class StexSMSClient:
         path: str,
         *,
         json_body: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         if not self.api_key:
             raise StexSMSError(401, "STEX_API_KEY is not configured")
@@ -73,7 +76,7 @@ class StexSMSClient:
                     url,
                     headers=self._headers(has_body=json_body is not None),
                     json=json_body,
-                    timeout=20.0,
+                    timeout=20.0 if timeout is None else timeout,
                 )
                 break
             except httpx.RemoteProtocolError as exc:
@@ -84,16 +87,24 @@ class StexSMSClient:
                 raise StexSMSError(503, f"Network error: {exc}") from exc
         assert resp is not None
 
+        retry_after: float | None = None
+        if resp.status_code == 429:
+            try:
+                retry_after = float(str(resp.headers.get("Retry-After") or "").strip())
+            except (TypeError, ValueError):
+                retry_after = None
         try:
             data = resp.json()
         except ValueError as exc:
-            raise StexSMSError(resp.status_code, resp.text[:200] or "Invalid JSON") from exc
+            raise StexSMSError(resp.status_code, resp.text[:200] or "Invalid JSON",
+                               retry_after=retry_after) from exc
 
         if resp.status_code >= 400:
             msg = ""
             if isinstance(data, dict):
                 msg = str(data.get("message") or data.get("error") or data)
-            raise StexSMSError(resp.status_code, msg or f"HTTP {resp.status_code}")
+            raise StexSMSError(resp.status_code, msg or f"HTTP {resp.status_code}",
+                               retry_after=retry_after)
 
         if not isinstance(data, dict):
             return {"data": data}
@@ -128,10 +139,10 @@ class StexSMSClient:
         """GET /liveaccess — active services and ranges."""
         return await self._request("GET", "/liveaccess")
 
-    async def success_otp(self) -> dict[str, Any]:
+    async def success_otp(self, timeout: float | None = None) -> dict[str, Any]:
         """GET /success-otp — last 50 successful OTPs for your allocated numbers."""
-        return await self._request("GET", "/success-otp")
+        return await self._request("GET", "/success-otp", timeout=timeout)
 
-    async def console(self) -> dict[str, Any]:
+    async def console(self, timeout: float | None = None) -> dict[str, Any]:
         """GET /console — global live feed of recent hits (last 15 minutes)."""
-        return await self._request("GET", "/console")
+        return await self._request("GET", "/console", timeout=timeout)
