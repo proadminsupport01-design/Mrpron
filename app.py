@@ -789,8 +789,11 @@ async def _process_ivas_message(bot, m) -> str:
             except Exception as exc:
                 logger.warning("ivas lucky/withdraw notify failed: %s", exc)
         _schedule_otp_group(_ivas_after_user())
-    logger.info("ivas sms delivered %s num=...%s src=%s",
-                "+".join(delivered) or "none", num[-4:], src)
+    # TG429Fix: "none" = SMS on a number no bot user holds whose group copy
+    # already went out on an earlier poll; it is rechecked, not missed.
+    (logger.info if delivered else logger.debug)(
+        "ivas sms delivered %s num=...%s src=%s",
+        "+".join(delivered) or "none", num[-4:], src)
     if owner_id is not None and not user_ok:
         return "+".join(delivered + ["retry-user"]) if delivered else "retry-user"
     return "+".join(delivered) or "group-only-retry-user"

@@ -46,6 +46,17 @@ from miahsms_client import MiahSMSClient, MiahSMSError
 from mk_client import MKNetworkClient, MKNetworkError
 from stex_client import DEFAULT_VOLTX_BASE_URL, StexSMSClient, StexSMSError
 
+# Prime 2026-12-26 TG429Fix: cosmetic edits (live timer, loading, profile,
+# live log, metrics, logs, access list) run with this flag ON. They yield to
+# real sends (OTP, number cards, button answers) and pause after any 429.
+_TG_COSMETIC: contextvars.ContextVar = contextvars.ContextVar("tg_cosmetic", default=False)
+_TG_GROUP_SPACING = 3.3          # ~18 msgs/min per group (Telegram cap 20/min)
+_TG_GLOBAL_SPACING = 0.04        # ~25 calls/s whole bot (Telegram cap ~30/s)
+_TG_COSMETIC_CHAT_SPACING = 2.5  # cosmetic edits per chat at most every 2.5s
+_TG_COSMETIC_PAUSE_CHAT = 60.0   # after a 429 in a chat: no cosmetic edits there 60s
+_TG_COSMETIC_PAUSE_ALL = 20.0    # after a private-chat 429: cosmetic edits pause everywhere 20s
+_TG_CRITICAL_HOLD = 1.5          # cosmetic edits in a chat wait this long after a real send
+
 logger = logging.getLogger("mk-telegram-bot")
 
 # All times shown to Prime/users are Bangladesh time (UTC+6), wherever the
@@ -1232,6 +1243,14 @@ class TelegramBotHandler:
         self._user_state: dict[int, str] = {}
         self._tg_group_lock = asyncio.Lock()
         self._tg_group_last = 0.0
+        self._tg_global_lock = asyncio.Lock()
+        self._tg_global_last = 0.0
+        self._tg_chat_block: dict[Any, float] = {}
+        self._tg_cosmetic_pause_chat: dict[Any, float] = {}
+        self._tg_cosmetic_pause_all = 0.0
+        self._tg_cosmetic_last: dict[Any, float] = {}
+        self._tg_critical_last: dict[Any, float] = {}
+        self._tg_429_count = 0
         self._user_service: dict[int, str] = {}
         self._user_number_count: dict[int, int] = {}
         self._last_range: dict[int, str] = {}
@@ -1317,7 +1336,14 @@ class TelegramBotHandler:
             return None
         url = f"https://api.telegram.org/bot{self.token}/{method}"
         chat_id = payload.get("chat_id")
-        is_group = isinstance(chat_id, int) and chat_id < 0
+        try:
+            _chat_int = int(chat_id) if chat_id is not None and str(chat_id).lstrip("-").isdigit() else None
+        except (TypeError, ValueError):
+            _chat_int = None
+        # TG429Fix: TELEGRAM_LOG_CHAT_ID arrives as a string ("-100..."), so
+        # the old isinstance(int) check never spaced OTP-group sends.
+        is_group = (_chat_int is not None and _chat_int < 0) or (
+            isinstance(chat_id, str) and chat_id.startswith("@"))
         # Public-name guard (Prime 2026-12-23): only the admin's own
         # private chat may see real provider/panel/host names. Every
         # other recipient (ordinary user, OTP group, log group) gets
@@ -1361,24 +1387,62 @@ class TelegramBotHandler:
                 payload = _pe_original or payload
                 _pe_original = None
         try:
-            if is_group and method in ("sendMessage", "editMessageText"):
-                async with self._tg_group_lock:
-                    wait = self._tg_group_last + 1.1 - time.monotonic()
-                    if wait > 0:
-                        await asyncio.sleep(wait)
-                    self._tg_group_last = time.monotonic()
+            _cosmetic = bool(_TG_COSMETIC.get()) and method in (
+                "editMessageText", "editMessageReplyMarkup", "sendMessage",
+                "editMessageCaption")
             _no_retry = method in ("getUpdates", "getMe", "deleteWebhook",
                                    "setMyCommands", "setChatMenuButton",
                                    "getChatMember", "answerCallbackQuery")
             _timeout = 35.0 if method == "getUpdates" else 15.0
+            _ckey = _chat_int if _chat_int is not None else chat_id
+            if method != "getUpdates" and _ckey is not None:
+                _now = time.monotonic()
+                if _cosmetic:
+                    _skip = self._tg_cosmetic_skip_reason(_ckey, _now)
+                    if _skip:
+                        return {"ok": False, "error_code": 429,
+                                "description": f"Too Many Requests: cosmetic {_skip}",
+                                "parameters": {"retry_after": 3},
+                                "cosmetic_skipped": True}
+                    self._tg_cosmetic_last[_ckey] = _now
+                else:
+                    self._tg_critical_last[_ckey] = _now
+                    _blk = self._tg_chat_block.get(_ckey, 0.0) - _now
+                    if _blk > 0 and not _no_retry:
+                        # Chat is under a 429: wait it out once instead of
+                        # firing into it (no double-429 storm).
+                        await asyncio.sleep(min(_blk, 60.0))
+            if is_group and method in ("sendMessage", "editMessageText"):
+                async with self._tg_group_lock:
+                    _now = time.monotonic()
+                    wait = max(self._tg_group_last + _TG_GROUP_SPACING - _now,
+                               self._tg_chat_block.get(_ckey, 0.0) - _now)
+                    if wait > 0:
+                        await asyncio.sleep(min(wait, 60.0))
+                    self._tg_group_last = time.monotonic()
+            if method != "getUpdates":
+                async with self._tg_global_lock:
+                    wait = self._tg_global_last + _TG_GLOBAL_SPACING - time.monotonic()
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                    self._tg_global_last = time.monotonic()
             resp = await self.client.post(url, json=payload, timeout=_timeout)
             data = resp.json()
             for _try in range(3):
-                if data.get("error_code") != 429 or _no_retry:
+                if data.get("error_code") != 429:
                     break
                 retry_after = int((data.get("parameters") or {}).get("retry_after") or 5)
-                logger.warning("Telegram 429, %ss wait kore abar pathacchi", retry_after)
+                self._tg_note_429(_ckey, retry_after, is_group)
+                logger.warning("Telegram 429 on %s (%s chat, %s), %ss wait%s",
+                               method, self._tg_chat_kind(chat_id),
+                               "cosmetic" if _cosmetic else "priority", retry_after,
+                               "" if (_cosmetic or _no_retry) else " kore abar pathacchi")
+                if _cosmetic or _no_retry:
+                    break  # cosmetic edit: drop this frame, never retry
                 await asyncio.sleep(min(retry_after + 1, 60))
+                if is_group and method in ("sendMessage", "editMessageText"):
+                    async with self._tg_group_lock:
+                        self._tg_group_last = time.monotonic()
                 resp = await self.client.post(url, json=payload, timeout=_timeout)
                 data = resp.json()
             if not data.get("ok") and _pe_original is not None:
@@ -1400,6 +1464,41 @@ class TelegramBotHandler:
         except (httpx.HTTPError, ValueError) as exc:
             logger.error("Telegram %s error: %s", method, exc)
             return None
+
+    def _tg_chat_kind(self, chat_id: Any) -> str:
+        try:
+            cid = int(chat_id)
+        except (TypeError, ValueError):
+            return "unknown"
+        if cid < 0:
+            return "group"
+        return "admin" if cid in self.admin_ids else "user"
+
+    def _tg_cosmetic_skip_reason(self, ckey: Any, now: float) -> str:
+        if now < self._tg_chat_block.get(ckey, 0.0):
+            return "skipped (chat flood wait)"
+        if now < self._tg_cosmetic_pause_chat.get(ckey, 0.0):
+            return "paused (recent 429 in chat)"
+        if now < self._tg_cosmetic_pause_all:
+            return "paused (recent 429)"
+        if now - self._tg_critical_last.get(ckey, -1e9) < _TG_CRITICAL_HOLD:
+            return "held (priority send in chat)"
+        if now - self._tg_cosmetic_last.get(ckey, -1e9) < _TG_COSMETIC_CHAT_SPACING:
+            return "throttled"
+        return ""
+
+    def _tg_note_429(self, ckey: Any, retry_after: int, is_group: bool) -> None:
+        now = time.monotonic()
+        self._tg_429_count += 1
+        if ckey is not None:
+            self._tg_chat_block[ckey] = max(self._tg_chat_block.get(ckey, 0.0),
+                                            now + max(1, int(retry_after)))
+            self._tg_cosmetic_pause_chat[ckey] = max(
+                self._tg_cosmetic_pause_chat.get(ckey, 0.0),
+                now + max(_TG_COSMETIC_PAUSE_CHAT, float(retry_after)))
+        if not is_group:
+            self._tg_cosmetic_pause_all = max(self._tg_cosmetic_pause_all,
+                                              now + _TG_COSMETIC_PAUSE_ALL)
 
     def _mini_capture(self, chat_id, text, reply_markup=None):
         try:
@@ -1716,6 +1815,7 @@ class TelegramBotHandler:
         self._stop_live_timer(int(user_id), None)
 
     async def _live_timer_loop(self, key: tuple[int, int], token: int) -> None:
+        _TG_COSMETIC.set(True)
         chat_id, message_id = key
         failures = 0
         try:
@@ -1729,17 +1829,25 @@ class TelegramBotHandler:
                             self.db.card_has_received_otp, card["user_id"], message_id) or await asyncio.to_thread(
                             self.db.any_number_received_sms, card["numbers"]):
                         # Remove the stale countdown once, keep the number card.
-                        await self._edit_message_text_raw(
-                            chat_id, message_id, card["base_text"],
-                            reply_markup=card["markup"])
+                        _pt = _TG_COSMETIC.set(False)
+                        try:
+                            await self._edit_message_text_raw(
+                                chat_id, message_id, card["base_text"],
+                                reply_markup=card["markup"])
+                        finally:
+                            _TG_COSMETIC.reset(_pt)
                         return
                 except Exception:
                     pass
                 remaining = float(card["deadline"]) - time.monotonic()
                 if remaining <= 0:
-                    await self._edit_message_text_raw(
-                        chat_id, message_id, self._live_expired_text(),
-                        reply_markup=self._live_expired_markup(card["numbers"], card.get("markup")))
+                    _pt = _TG_COSMETIC.set(False)
+                    try:
+                        await self._edit_message_text_raw(
+                            chat_id, message_id, self._live_expired_text(),
+                            reply_markup=self._live_expired_markup(card["numbers"], card.get("markup")))
+                    finally:
+                        _TG_COSMETIC.reset(_pt)
                     return
                 interval = (self._live_timer_last_interval if remaining <= 60
                             else self._live_timer_interval)
@@ -1758,6 +1866,8 @@ class TelegramBotHandler:
                     reply_markup=card["markup"])
                 if res and res.get("ok"):
                     failures = 0
+                elif (res or {}).get("cosmetic_skipped"):
+                    failures = 0  # paused/throttled frame: try next tick
                 else:
                     desc = str((res or {}).get("description") or "").lower()
                     if "message is not modified" in desc:
@@ -1777,6 +1887,7 @@ class TelegramBotHandler:
                 self._live_card_tasks.pop(key, None)
 
     async def _live_animator(self, ctx: dict[str, Any]) -> None:
+        _TG_COSMETIC.set(True)
         stages = (("⏳ Searching number…", 10),
                   ("⏳ Checking live range…", 40),
                   ("🚀 Connecting…", 70),
@@ -8361,6 +8472,7 @@ class TelegramBotHandler:
             task.cancel()
 
     async def _railway_metrics_loop(self, chat_id, user_id, message_id, first_text: str) -> None:
+        _TG_COSMETIC.set(True)
         last_text = first_text
         deadline = time.monotonic() + RAILWAY_LOG_SESSION_SECONDS
         try:
@@ -8445,6 +8557,7 @@ class TelegramBotHandler:
             task.cancel()
 
     async def _railway_log_loop(self, chat_id, user_id, message_id, first_body: str) -> None:
+        _TG_COSMETIC.set(True)
         """Edit the same message every ~5s while the log changes.
         Stops by itself after RAILWAY_LOG_SESSION_SECONDS."""
         last_body = first_body
@@ -8458,6 +8571,7 @@ class TelegramBotHandler:
                 last_body = body
                 await self._show(chat_id, self._railway_log_screen(body, live=True),
                                  self._railway_log_keyboard(live=True), message_id)
+            _TG_COSMETIC.set(False)
             await self._show(
                 chat_id,
                 self._railway_log_screen(
@@ -17470,6 +17584,7 @@ class TelegramBotHandler:
         username: str | None,
         initial_text: str,
     ) -> None:
+        _TG_COSMETIC.set(True)
         """Keep the open My Profile card live: edit it in place whenever the
         balance or today's OTP count changes (checked every 2 seconds), so
         the user sees the new balance in realtime as codes arrive."""
@@ -18427,6 +18542,7 @@ class TelegramBotHandler:
         return "\n".join(lines)
 
     async def _logs_updater(self, chat_id: int, user_id: int, message_id: int, initial_text: str) -> None:
+        _TG_COSMETIC.set(True)
         last_text = initial_text
         while self._user_state.get(user_id) == "viewing_logs":
             await asyncio.sleep(3)
@@ -19550,6 +19666,7 @@ class TelegramBotHandler:
         message_id: int,
         initial_text: str,
     ) -> None:
+        _TG_COSMETIC.set(True)
         last_text = initial_text
         while self._user_state.get(user_id) == "viewing_access_list":
             await asyncio.sleep(5)
