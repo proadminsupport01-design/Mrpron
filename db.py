@@ -10,6 +10,7 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -114,7 +115,9 @@ _PROTECTED_TABLES = {
 }
 # NoDataLoss 2026-12-26: runtime/handover keys never go through the generic
 # settings push/restore (each instance writes them directly).
-_RUNTIME_KEYS = {"bot_running", "bot_started_id", "clean_shutdown_for", "clean_shutdown_at"}
+_RUNTIME_KEYS = {"bot_running", "bot_started_id", "clean_shutdown_for", "clean_shutdown_at",
+                 # ExactMatch 2026-12-26: liveness + last shutdown numbers
+                 "heartbeat_for", "heartbeat_at", "last_shutdown_snapshot"}
 # Critical (user code/balance/history): fast write-through loop ~1.5s.
 _CRITICAL_TABLES = _PROTECTED_TABLES
 # Append-style tables: push only NEW local rows (rowid watermark), not the
@@ -291,8 +294,8 @@ class BotDatabase:
                 try:
                     self.prev_runtime = {
                         str(r["key"]): str(r["value"]) for r in pg.execute(
-                            "SELECT key, value FROM settings WHERE key IN "
-                            "('bot_running','bot_started_id','clean_shutdown_for','clean_shutdown_at')").fetchall()}
+                            "SELECT key, value FROM settings WHERE key IN ("
+                            + ",".join("'" + k + "'" for k in sorted(_RUNTIME_KEYS)) + ")").fetchall()}
                 except Exception:
                     self.prev_runtime = {}
                 # Supabase ekdom khali hole local tai asol (first migration),
@@ -431,6 +434,16 @@ class BotDatabase:
 
     @staticmethod
     def _nat_key(table: str, row: Any) -> tuple:
+        # ExactMatch: every new message row carries a unique row_uid, so two
+        # real rows with the same text in the same second are never merged
+        # into one in Supabase (that made restart counts drop).
+        if table == "messages":
+            try:
+                _u = row["row_uid"]
+            except Exception:
+                _u = None
+            if _u:
+                return ("u", str(_u))
         return tuple(str(row[c]) if row[c] is not None else "" for c in _NATURAL_KEYS[table])
 
     def _merge_restore_rows(self, conn: Any, table: str, rows: list, local_cols: list) -> None:
@@ -557,7 +570,7 @@ class BotDatabase:
                 tcol = _TIME_COLS.get(table, "created_at")
                 lo = min(int(r[tcol] or 0) for r in rows)
                 hi = max(int(r[tcol] or 0) for r in rows)
-                kc = ",".join(_NATURAL_KEYS[table])
+                kc = ",".join(_NATURAL_KEYS[table]) + (",row_uid" if table == "messages" else "")
                 remote_keys = {self._nat_key(table, x) for x in pg.execute(
                     f"SELECT {kc} FROM {table} WHERE {tcol} >= ? AND {tcol} <= ?", (lo, hi)).fetchall()}
                 ins_cols = [c for c in cols if c != "id"]
@@ -651,6 +664,11 @@ class BotDatabase:
             return
         if not getattr(self,'_restore_complete',False):
             return  # restore sesh na hole push korle khali local PG er ON row muche dibe
+        if not getattr(self, 'handover_done', True):
+            # ExactMatch: a new container stays passive (no push at all)
+            # until the previous one has stopped and its final data is
+            # pulled; otherwise its stale tables could overwrite live data.
+            return
         if not self._push_lock.acquire(timeout=lock_timeout):
             return
         try:
@@ -723,6 +741,11 @@ class BotDatabase:
                 continue
             # Non-critical tables (numbers/ranges/ON-OFF) every 5s.
             self._push_to_supabase(exclude=_CRITICAL_TABLES)
+            # ExactMatch: active instance heartbeat, so a new container can
+            # tell "old one still running (deploy)" from "old one crashed".
+            if self._is_pg and self.handover_done and not getattr(self, '_stopped', False):
+                self.pg_set_runtime({"heartbeat_for": self.instance_id,
+                                     "heartbeat_at": str(int(time.time()))})
 
     def _fast_sync_loop(self) -> None:
         """Write-through for user codes/balances/history: ~1.5s after a
@@ -760,16 +783,22 @@ class BotDatabase:
         except Exception:
             return None
 
-    def final_flush(self, timeout: float = 8.0) -> bool:
+    def final_flush(self, timeout: float = 8.0, snapshot: dict[str, Any] | None = None) -> bool:
         """Shutdown: push EVERY dirty table (critical first) then mark this
-        instance cleanly stopped. Returns True if everything landed."""
+        instance cleanly stopped (+ the numbers of its shutdown report, so the
+        next instance can prove its startup report matches). Returns True if
+        everything landed."""
         if not self._is_pg:
             return True
         deadline = time.monotonic() + max(1.0, timeout)
         if not self._restore_complete:
             print("[sync] final flush skipped: restore not complete", flush=True)
             return False
-        self.handover_done = True  # shutting down: nothing left to wait for
+        if not self.handover_done:
+            # Passive container (never took over): it did no work, so it has
+            # nothing to save and must not mark itself as the clean stop.
+            print("[sync] final flush skipped: instance was never active", flush=True)
+            return False
         ok = True
         for attempt in range(3):
             left = deadline - time.monotonic()
@@ -784,9 +813,15 @@ class BotDatabase:
                 break
         if self._dirty_tables:
             ok = False
-        marked = self.pg_set_runtime({
-            "bot_running": "0", "clean_shutdown_for": self.instance_id,
-            "clean_shutdown_at": str(int(time.time()))})
+        self._stopped = True
+        _vals = {"bot_running": "0", "clean_shutdown_for": self.instance_id,
+                 "clean_shutdown_at": str(int(time.time()))}
+        if snapshot is not None:
+            _snap = dict(snapshot)
+            _snap["for"] = self.instance_id
+            _snap["flush_ok"] = bool(ok)
+            _vals["last_shutdown_snapshot"] = json.dumps(_snap, separators=(",", ":"))
+        marked = self.pg_set_runtime(_vals)
         print(f"[sync] final flush {'OK' if ok else 'INCOMPLETE'}, marker {'OK' if marked else 'FAILED'}", flush=True)
         return ok and marked
 
@@ -871,6 +906,204 @@ class BotDatabase:
         with self._dirty_lock:
             self._dirty_tables.update({"users", "settings"})
         return info
+
+    # ---------------- ExactMatch (2026-12-26) ----------------
+    def pg_get_runtime_many(self, keys: list[str]) -> dict[str, str]:
+        if not self._is_pg or not keys:
+            return {}
+        try:
+            with self._pg_connect() as pg:
+                ph = ",".join("?" * len(keys))
+                rows = pg.execute(f"SELECT key, value FROM settings WHERE key IN ({ph})",
+                                  tuple(keys)).fetchall()
+            return {str(r["key"]): str(r["value"]) for r in rows}
+        except Exception:
+            return {}
+
+    def final_handover_sync(self) -> dict[str, Any]:
+        """New container, after the previous one stopped (or was found dead):
+        make local EXACTLY equal to Supabase. This container did no work while
+        passive, so Supabase (= the old container's final flush) is the truth:
+        balances and total earnings are taken as-is (no max, no delta), codes
+        and history are union-merged, everything else replaced. Then pushes
+        and the heartbeat start."""
+        info: dict[str, Any] = {"ok": False, "users": 0, "rows": 0}
+        if not self._is_pg:
+            self.handover_done = True
+            info["ok"] = True
+            return info
+        if not self._restore_complete:
+            info["error"] = "restore not complete"
+            return info
+        since = int(self._restore_started_at) - 900
+        try:
+            with self._pg_connect() as pg:
+                self._ensure_pg_tables(pg)
+                remote_settings = pg.execute("SELECT key, value FROM settings").fetchall()
+                remote_users = pg.execute("SELECT * FROM users").fetchall()
+                has_msgs = pg.execute("SELECT id FROM messages LIMIT 1").fetchall()
+                if not remote_settings and not remote_users and not has_msgs:
+                    # First migration: Supabase empty, local is the truth.
+                    self.handover_done = True
+                    with self._dirty_lock:
+                        self._dirty_tables.update(_SYNC_TABLES)
+                    info.update(ok=True, empty_remote=True)
+                    return info
+                window: dict[str, list] = {}
+                for t in ("messages", "radar_hits", "user_logs", "deliveries", "seen_sms_ids"):
+                    tc = _TIME_COLS[t]
+                    window[t] = pg.execute(f"SELECT * FROM {t} WHERE {tc} >= ?", (since,)).fetchall()
+                full_pk = {t: pg.execute(f"SELECT * FROM {t}").fetchall()
+                           for t in ("user_number_history", "mk_requests")}
+                withdraws = pg.execute("SELECT * FROM withdraw_requests").fetchall()
+                replace = {t: pg.execute(f"SELECT * FROM {t}").fetchall()
+                           for t in _SYNC_TABLES if t not in _PROTECTED_TABLES}
+            self._suppress_dirty = True
+            try:
+                with self._connect() as conn:
+                    def _cols(t: str) -> list[str]:
+                        return [r[1] for r in conn.execute(f"PRAGMA table_info({t})").fetchall()]
+                    # 1) non-protected tables (numbers, ranges, ON/OFF): replace
+                    for t, rows in replace.items():
+                        lc = _cols(t)
+                        if not lc:
+                            continue
+                        conn.execute(f"DELETE FROM {t}")
+                        if rows:
+                            cols = [c for c in rows[0].keys() if c in lc]
+                            conn.executemany(
+                                f"INSERT OR REPLACE INTO {t} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                                [tuple(r[c] for c in cols) for r in rows])
+                    # 2) users: Supabase values exactly (balance incl.)
+                    lc = _cols("users")
+                    for r in remote_users:
+                        cols = [c for c in r.keys() if c in lc]
+                        conn.execute(
+                            f"INSERT OR REPLACE INTO users ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                            tuple(r[c] for c in cols))
+                        info["users"] += 1
+                    # 3) settings: Supabase values exactly (total earnings
+                    # incl.); local-only new keys of this version stay.
+                    for r in remote_settings:
+                        k = str(r["key"])
+                        if k in _RUNTIME_KEYS:
+                            continue
+                        conn.execute("INSERT INTO settings (key, value) VALUES (?,?) "
+                                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, r["value"]))
+                    # 4) codes/history: union (local is a subset anyway)
+                    for t, rows in window.items():
+                        if not rows:
+                            continue
+                        before = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                        self._merge_restore_rows(conn, t, rows, _cols(t))
+                        info["rows"] += int(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]) - int(before)
+                    if withdraws:
+                        self._merge_restore_rows(conn, "withdraw_requests", withdraws, _cols("withdraw_requests"))
+                    for t, rows in full_pk.items():
+                        if not rows:
+                            continue
+                        lc = _cols(t)
+                        cols = [c for c in rows[0].keys() if c in lc]
+                        conn.executemany(
+                            f"INSERT OR REPLACE INTO {t} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                            [tuple(r[c] for c in cols) for r in rows])
+            finally:
+                self._suppress_dirty = False
+            # Everything local now exists in Supabase: nothing to push back.
+            self._init_watermarks(self._local_max_rowids(), full=False)
+            with self._dirty_lock:
+                self._dirty_tables.clear()
+                self._dirty_tables.add("settings")  # new keys of this version
+            self._balance_cache.clear()
+            self._settings_cache.clear()
+            self._enabled_services_cache = None
+            self._enabled_ranges_cache = None
+            self._hidden_ranges_cache = None
+            self._hidden_services_cache = None
+            self._dynamic_ranges_cache = None
+            self._custom_rates_cache = None
+            info["ok"] = True
+        except Exception as exc:
+            print(f"[sync] final handover sync failed: {exc}", flush=True)
+            info["error"] = str(exc)[:160]
+            return info
+        self.handover_done = True
+        return info
+
+    @staticmethod
+    def make_report_snapshot(report: dict[str, Any]) -> dict[str, Any]:
+        st = report.get("stats") or {}
+        users = {}
+        for u in (report.get("users") or [])[:500]:
+            users[str(u.get("user_id"))] = [
+                round(float(u.get("balance_bdt") or 0), 4), int(u.get("codes_received") or 0),
+                int(u.get("numbers_taken") or 0), str(u.get("full_name") or "User")[:40]]
+        return {"at": int(time.time()), "messages": int(st.get("total_messages") or 0),
+                "requests": int(st.get("total_requests") or 0),
+                "users_n": int(st.get("total_users") or 0),
+                "earned_bdt": round(float(st.get("earned_bdt") or 0), 6),
+                "earned_usd": round(float(st.get("earned_usd") or 0), 6), "users": users}
+
+    @staticmethod
+    def compare_report_snapshot(snap_json: str | None, prev_id: str,
+                                report: dict[str, Any]) -> list[str]:
+        """Admin-only lines comparing this startup report with the previous
+        instance's shutdown report."""
+        if not snap_json:
+            return ["ℹ️ <b>Check:</b> previous version saved no shutdown numbers, "
+                    "so there is nothing to compare this time. From the next update every "
+                    "restart report is checked."]
+        try:
+            snap = json.loads(snap_json)
+        except Exception:
+            return ["ℹ️ <b>Check:</b> last shutdown numbers could not be read."]
+        if prev_id and str(snap.get("for") or "") != prev_id:
+            return ["ℹ️ <b>Check:</b> previous run stopped without a clean shutdown, "
+                    "so there are no shutdown numbers to compare."]
+        now = BotDatabase.make_report_snapshot(report)
+        diffs: list[str] = []
+        d_msg = now["messages"] - int(snap.get("messages") or 0)
+        d_req = now["requests"] - int(snap.get("requests") or 0)
+        d_bdt = round(now["earned_bdt"] - float(snap.get("earned_bdt") or 0), 6)
+        d_usd = round(now["earned_usd"] - float(snap.get("earned_usd") or 0), 6)
+        if d_msg:
+            diffs.append(f"OTP {d_msg:+d}")
+        if d_req:
+            diffs.append(f"Numbers {d_req:+d}")
+        if abs(d_bdt) >= 0.005 or abs(d_usd) >= 0.000005:
+            diffs.append(f"Earnings ৳{d_bdt:+.2f} (${d_usd:+.5f})")
+        if now["users_n"] != int(snap.get("users_n") or 0):
+            diffs.append(f"Users {now['users_n'] - int(snap.get('users_n') or 0):+d}")
+        user_lines: list[str] = []
+        old_users = snap.get("users") or {}
+        for uid, vals in now["users"].items():
+            ov = old_users.get(uid)
+            if not ov:
+                continue
+            db_ = round(vals[0] - float(ov[0]), 4)
+            dc = vals[1] - int(ov[1])
+            dn = vals[2] - int(ov[2])
+            if abs(db_) >= 0.005 or dc or dn:
+                parts = []
+                if dc:
+                    parts.append(f"codes {dc:+d}")
+                if dn:
+                    parts.append(f"nums {dn:+d}")
+                if abs(db_) >= 0.005:
+                    parts.append(f"balance ৳{db_:+.2f}")
+                import html as _h
+                user_lines.append(f"• {_h.escape(vals[3])} [<code>{uid}</code>]: " + ", ".join(parts))
+        missing = [u for u in old_users if u not in now["users"]]
+        if missing:
+            diffs.append(f"{len(missing)} user(s) missing")
+        if not diffs and not user_lines:
+            return ["✅ <b>Matches last shutdown</b> (OTP codes, numbers, earnings, "
+                    "every user's codes and balance)"]
+        out = ["⚠️ <b>Difference vs last shutdown:</b> " + (", ".join(diffs) if diffs else "user details below")]
+        out.extend(user_lines[:10])
+        if not snap.get("flush_ok", True):
+            out.append("⚠️ Last shutdown could not finish saving in time.")
+        return out
 
     def _connect(self) -> Any:
         # Speed: bot shobshomoy local SQLite e chole (instant click),
@@ -1091,6 +1324,7 @@ class BotDatabase:
                 "rate_usd": "REAL NOT NULL DEFAULT 0",
                 "user_id": "INTEGER",
                 "user_earned_bdt": "REAL NOT NULL DEFAULT 0",
+                "row_uid": "TEXT",
             },
             "dynamic_ranges": {
                 "provider_rate": "REAL NOT NULL DEFAULT 0",
@@ -1862,10 +2096,10 @@ class BotDatabase:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO messages (number, range_name, source, message, otp, received_at, rate_bdt, rate_usd, user_id, user_earned_bdt, provider, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (number, range_name, source, message, otp, received_at, rate_bdt, rate_usd, user_id, user_earned_bdt, provider, created_at, row_uid)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_num, range_name or "Unknown", source or "Unknown", message, otp, received_at, rate_bdt, rate_usd, user_id, user_earned_bdt, provider or "", int(time.time())),
+                (clean_num, range_name or "Unknown", source or "Unknown", message, otp, received_at, rate_bdt, rate_usd, user_id, user_earned_bdt, provider or "", int(time.time()), uuid.uuid4().hex),
             )
             conn.execute(
                 "UPDATE numbers SET has_received_sms = 1 WHERE number = ?",
@@ -1945,10 +2179,10 @@ class BotDatabase:
 
             conn.execute(
                 """
-                INSERT INTO messages (number, range_name, source, message, otp, received_at, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (number, range_name, source, message, otp, received_at, created_at, row_uid)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_num, range_name or "Unknown", source or "Unknown", message, otp, received_at, created_ts),
+                (clean_num, range_name or "Unknown", source or "Unknown", message, otp, received_at, created_ts, uuid.uuid4().hex),
             )
             return True
 
@@ -3035,6 +3269,7 @@ class BotDatabase:
                     u.last_seen,
                     u.is_banned,
                     u.number_limit,
+                    u.balance_bdt,
                     (SELECT COUNT(*) FROM mk_requests r WHERE r.user_id = u.user_id) AS numbers_taken,
                     (
                         SELECT COUNT(*)

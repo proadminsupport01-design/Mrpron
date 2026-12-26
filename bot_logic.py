@@ -18410,13 +18410,17 @@ class TelegramBotHandler:
         reason: str = "Manual Report",
         target_chat_ids: list[int] | None = None,
         error_detail: str = "",
+        report_data: dict[str, Any] | None = None,
+        extra_lines: list[str] | None = None,
     ) -> None:
-        """Send a formatted summary + detailed .txt report to admins."""
+        """Send a formatted summary + detailed .txt report to admins.
+        report_data: numbers taken at an exact moment (shutdown/startup), so
+        the report shows those, not what arrived while it was being sent."""
         recipients = target_chat_ids if target_chat_ids is not None else list(self.admin_ids)
         if not recipients or not self.token:
             return
 
-        report = self.db.get_full_report_data()
+        report = report_data if report_data is not None else self.db.get_full_report_data()
         stats = report["stats"]
         users = report["users"]
         recent_sms = report["recent_sms"]
@@ -18437,6 +18441,8 @@ class TelegramBotHandler:
         ]
         if error_detail:
             summary_lines.append(f"⚠️ <b>Error:</b> <code>{html.escape(error_detail[:300])}</code>")
+        for _xl in (extra_lines or []):
+            summary_lines.append(_xl)
 
         if users:
             summary_lines.append("\n👤 <b>User Breakdown (Top 15):</b>")
@@ -18463,6 +18469,9 @@ class TelegramBotHandler:
         ]
         if error_detail:
             txt_lines.append(f"Error Details     : {error_detail}")
+        txt_lines.append(f"Total Earnings    : BDT {stats['earned_bdt']:.2f} (USD {stats['earned_usd']:.5f})")
+        for _xl in (extra_lines or []):
+            txt_lines.append("Check             : " + re.sub(r"<[^>]+>", "", _xl))
 
         txt_lines.extend([
             "",
