@@ -185,6 +185,14 @@ def _railway_env() -> dict[str, Any]:
     }
 
 
+def _credit_left_line(info: dict[str, Any]) -> str:
+    """EgressFix: exact credit only; never an estimate."""
+    left = info.get("left")
+    if left is not None and info.get("left_exact"):
+        return f"💰 Credit left: ${float(left):.2f}"
+    return "💰 Credit left: unknown (check Railway website)"
+
+
 def _railway_cost_from_usage(rows: Any) -> float | None:
     """Dollar cost from aggregated usage rows [{measurement, value}]."""
     if not isinstance(rows, list) or not rows:
@@ -6172,6 +6180,7 @@ class TelegramBotHandler:
                 f"({totals['pending_bdt']:.2f} tk)\n"
                 f"Profit Today: <b>{rep['profit_bdt']:.2f} tk</b>\n"
                 f"Total SMS: <b>{stats['total_messages']}</b>\n"
+                "<i>ℹ️ Counts user OTPs only now (console SMS not saved/counted; old totals kept).</i>\n"
                 f"{sync_str}\n"
                 + "".join(l + "\n" for l in await self._sync_lines())
                 + f"Updated: {now_bdt.strftime('%I:%M:%S %p BDT')}")
@@ -7095,10 +7104,15 @@ class TelegramBotHandler:
                     info["left_exact"] = True
             except (TypeError, ValueError):
                 pass
-            if info["cost"] is not None:
-                if info["left"] is None:
-                    info["left"] = max(0.0, env["credit_total"] - info["cost"])
+            if info["cost"] is not None and info["left"] is not None:
                 return info
+        # EgressFix 2026-12-27: the old "~$5 minus project cost" guess showed
+        # $4.62 while the real credit was $0.94. Credit left is shown ONLY
+        # when Railway gives the exact balance; else "unknown".
+        if info["left"] is None:
+            await self._railway_credit_exact(info, env)
+        if info["cost"] is not None:
+            return info
         # 2) Aggregated resource usage -> dollars via list prices. Try the
         #    argument shapes Railway has used; first one that answers wins.
         usage_queries = []
@@ -7123,10 +7137,37 @@ class TelegramBotHandler:
             cost = _railway_cost_from_usage((data or {}).get("usage"))
             if cost is not None:
                 info["cost"] = cost
-                info["left"] = max(0.0, env["credit_total"] - cost)
                 return info
         info["error"] = err or "Prime Hosters usage could not be read with this token."
         return info
+
+    async def _railway_credit_exact(self, info: dict[str, Any], env: dict[str, Any]) -> None:
+        """Try the other API shapes that expose the account's real credit
+        balance (project token / project id). Never guesses."""
+        tries: list[tuple[str, dict[str, Any]]] = [(
+            "query { projectToken { project { workspace { customer "
+            "{ creditBalance currentUsage } } } } }", {})]
+        if env["project_id"]:
+            tries.append((
+                "query($pid: String!) { project(id: $pid) { workspace { customer "
+                "{ creditBalance currentUsage } } } }", {"pid": env["project_id"]}))
+            tries.append((
+                "query($pid: String!) { project(id: $pid) { team { customer "
+                "{ creditBalance currentUsage } } } }", {"pid": env["project_id"]}))
+        for query, variables in tries:
+            data, _err = await _railway_gql(self.client, query, variables)
+            node = (data or {}).get("projectToken") or data or {}
+            proj = node.get("project") or {}
+            customer = ((proj.get("workspace") or proj.get("team") or {}).get("customer")) or {}
+            try:
+                if customer.get("creditBalance") is not None:
+                    info["left"] = float(customer["creditBalance"])
+                    info["left_exact"] = True
+                    if info["cost"] is None and customer.get("currentUsage") is not None:
+                        info["cost"] = float(customer["currentUsage"])
+                    return
+            except (TypeError, ValueError):
+                continue
 
     async def _railway_deployment(self) -> dict[str, Any]:
         """Latest deployment {id, status, createdAt} or {} with 'error'."""
@@ -7189,13 +7230,70 @@ class TelegramBotHandler:
             {"text": "🔑 All API Keys", "callback_data": "railway_keys", "style": "success"},
             {"text": "⚙️ Variables", "callback_data": "railway_vars", "style": "success"},
         ])
-        rows.append([{"text": "🤖 AI API Key", "callback_data": "railway_aikey", "style": "success"}])
+        rows.append([{"text": "🤖 AI API Key", "callback_data": "railway_aikey", "style": "success"},
+                     {"text": "📶 Data Meter", "callback_data": "railway_datameter", "style": "primary"}])
         if pending:
             rows.append([{"text": f"🚀 Deploy Changes ({pending})",
                           "callback_data": "railway_var_deploy", "style": "success"}])
         rows.append([{"text": "🔙 Back", "callback_data": "railway_back", "style": "danger"}])
         return {"inline_keyboard": rows}
 
+
+    # ---- 📶 Data Meter (EgressFix 2026-12-27, admin only) ----
+    # Railway bills EGRESS (data the bot sends out). This shows roughly how
+    # much each part sends, since start and today (Bangladesh day).
+    @staticmethod
+    def _fmt_bytes(n: float) -> str:
+        n = float(n or 0)
+        for unit in ("B", "KB", "MB", "GB"):
+            if n < 1024 or unit == "GB":
+                return f"{n:.0f} {unit}" if unit == "B" else f"{n:.2f} {unit}"
+            n /= 1024.0
+        return f"{n:.2f} GB"
+
+    def _data_meter_text(self) -> str:
+        from db import EGRESS
+        snap = EGRESS.snapshot()
+        now = time.time()
+        up = max(1.0, now - float(snap["started_at"]))
+        order = ["Supabase", "Telegram", "MK Network", "IVAS", "MiahSMS", "StexSMS",
+                 "VoltxSMS", "Stex/Voltx", "Hosting API", "GitHub", "Other"]
+        cats = [c for c in order if c in snap["total"] or c in snap["today"]]
+        cats += [c for c in snap["total"] if c not in cats]
+        tot_all = sum(snap["total"].values())
+        tot_today = sum(snap["today"].values())
+        h, rem = divmod(int(up), 3600)
+        lines = ["📶 <b>Data Meter</b> (data the bot sends out)", "━━━━━━━━━━━━━━",
+                 f"⏰ Since start: <b>{h}h {rem // 60}m</b>", ""]
+        if not cats:
+            lines.append("No data sent yet.")
+        for c in cats:
+            lines.append(f"• <b>{html.escape(c)}</b>: today {self._fmt_bytes(snap['today'].get(c, 0))}"
+                         f" | since start {self._fmt_bytes(snap['total'].get(c, 0))}"
+                         f" ({snap['calls'].get(c, 0)} sends)")
+        per_day = tot_all / up * 86400.0
+        lines += ["", f"📦 Total today: <b>{self._fmt_bytes(tot_today)}</b>",
+                  f"📦 Total since start: <b>{self._fmt_bytes(tot_all)}</b>",
+                  f"📈 At this speed: ~<b>{self._fmt_bytes(per_day)}</b> per day",
+                  ""]
+        try:
+            ds = getattr(self.db, "diff_stats", {}) or {}
+            lines.append(f"🗄 Supabase rows sent: {ds.get('rows_sent', 0)}, removed: "
+                         f"{ds.get('rows_deleted', 0)}, full uploads: {ds.get('full_pushes', 0)}")
+        except Exception:
+            pass
+        lines += ["<i>Approx: request sizes only (encryption/network overhead not counted, "
+                  "real usage is a little higher). Resets when the bot restarts. "
+                  "Exact bill: Railway website → Usage.</i>",
+                  f"Updated: {datetime.datetime.now(BDT_TZ).strftime('%I:%M:%S %p BDT')}"]
+        return "\n".join(lines)
+
+    def _data_meter_keyboard(self) -> dict[str, Any]:
+        return {"inline_keyboard": [
+            [{"text": "🔄 Refresh", "callback_data": "railway_datameter_refresh", "style": "success"}],
+            [{"text": "🔙 Back", "callback_data": "railway_home", "style": "primary"},
+             {"text": "🏠 Main Menu", "callback_data": "back_to_menu", "style": "danger"}],
+        ]}
 
     # ---- AI API Key inside Prime Hosters (Prime, 2026-12-21) ----
     # The key is written straight to the hosting variable AI_API_KEY via
@@ -7349,6 +7447,95 @@ class TelegramBotHandler:
         del raw
         self._var_names_cache = set(result.keys())
         return result, ""
+
+    # ---- 💾 Save .env (Prime 2026-12-27 23:46) ----
+    # Admin private chat only. ALL service variables with real values as a
+    # .env.txt document, built in memory only (never disk / DB / Supabase /
+    # GitHub / logs), sent protected and auto-deleted after 2 minutes.
+    @staticmethod
+    def _env_line(k: str, v: str) -> str:
+        if v == "" or re.fullmatch(r"[A-Za-z0-9_./:@+,=%-]*", v):
+            return f"{k}={v}"
+        esc = v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "")
+        return f'{k}="{esc}"'
+
+    def _env_text(self, values: dict[str, str]) -> str:
+        return "".join(self._env_line(k, values[k]) + "\n" for k in sorted(values))
+
+    async def _send_document_bytes(self, chat_id: int, filename: str, content: bytes,
+                                   caption: str = "", protect: bool = True) -> int:
+        """sendDocument from memory. Returns message_id (0 on failure)."""
+        if not self.token:
+            return 0
+        try:
+            resp = await self.client.post(
+                f"https://api.telegram.org/bot{self.token}/sendDocument",
+                data={"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML",
+                      "protect_content": "true" if protect else "false"},
+                files={"document": (filename, content, "text/plain")},
+                timeout=30.0)
+            data = resp.json()
+            if data.get("ok"):
+                return int(((data.get("result") or {}).get("message_id")) or 0)
+            logger.warning("Save .env: sendDocument not ok (%s)", data.get("error_code"))
+        except Exception as exc:
+            logger.warning("Save .env: sendDocument failed (%s)", type(exc).__name__)
+        return 0
+
+    async def _auto_delete_later(self, chat_id: int, message_id: int, delay: float = 120.0) -> None:
+        try:
+            await asyncio.sleep(delay)
+            await self.tg_call("deleteMessage", {"chat_id": chat_id, "message_id": int(message_id)})
+        except Exception:
+            pass
+
+    async def _handle_save_env(self, cb_id, chat_id, user_id, data, message_id) -> None:
+        if not self._is_admin(user_id) or int(chat_id) != int(user_id):
+            await self.answer_callback(cb_id, "⛔ Admin private chat only.", show_alert=True)
+            return
+        page = self._var_view_page.get(user_id, 0)
+        if data == "railway_var_saveenv":
+            await self.answer_callback(cb_id, "💾 Save .env")
+            await self._show(
+                chat_id,
+                "💾 <b>Save .env</b>\n━━━━━━━━━━━━━━\n"
+                "The bot will send you a file <b>.env.txt</b> with ALL variables of this "
+                "service and their REAL values (tokens, keys, passwords).\n\n"
+                "• Sent only here, in your private chat\n"
+                "• Forwarding/saving is blocked (protected)\n"
+                "• The file deletes itself after 2 minutes\n\n"
+                "Send it now?",
+                {"inline_keyboard": [
+                    [{"text": "✅ Yes, send .env.txt", "callback_data": "railway_var_saveenv_yes",
+                      "style": "success"}],
+                    [{"text": "🔙 Back", "callback_data": f"railway_vars_p{page}", "style": "primary"},
+                     {"text": "🏠 Main Menu", "callback_data": "back_to_menu", "style": "danger"}],
+                ]},
+                message_id)
+            return
+        values, err = await self._fetch_variables_map()
+        if values is None:
+            await self.answer_callback(cb_id, "⚠️ Could not read variables.", show_alert=True)
+            await self._send_variables_manager(
+                chat_id, user_id, message_id, page=page,
+                note=f"⚠️ .env not sent: {html.escape(err or 'variables could not be read')}")
+            return
+        count = len(values)
+        content = self._env_text(values).encode("utf-8")
+        del values
+        caption = ("⚠️ <b>SECRET FILE</b> — all bot variables with real values "
+                   f"({count}). Keep it private, never share or forward it.\n"
+                   "🕑 This message deletes itself in 2 minutes.")
+        mid = await self._send_document_bytes(chat_id, ".env.txt", content, caption, protect=True)
+        del content
+        if not mid:
+            await self.answer_callback(cb_id, "⚠️ Sending failed. Try again.", show_alert=True)
+            return
+        asyncio.create_task(self._auto_delete_later(chat_id, mid, 120.0))
+        await self.answer_callback(cb_id, f"✅ .env.txt sent ({count} variables)")
+        await self._send_variables_manager(
+            chat_id, user_id, message_id, page=page,
+            note=f"✅ <b>.env.txt sent</b> ({count} variables). It deletes itself in 2 minutes.")
 
     async def _fetch_variable_names(self) -> tuple[set[str] | None, str]:
         """Names of ALL variables; values discarded at once."""
@@ -7599,6 +7786,8 @@ class TelegramBotHandler:
             {"text": "🔁 Refresh", "callback_data": f"railway_vars_p{page}",
              "style": "primary"},
         ])
+        rows.append([{"text": "💾 Save .env", "callback_data": "railway_var_saveenv",
+                      "style": "success"}])
         deploy = self._var_deploy_row()
         if deploy:
             rows.append(deploy)
@@ -7945,6 +8134,9 @@ class TelegramBotHandler:
                 return True
             await self.answer_callback(cb_id, "🚀 Deploying changes...")
             await self._deploy_var_changes(chat_id, user_id, message_id)
+            return True
+        if data in ("railway_var_saveenv", "railway_var_saveenv_yes"):
+            await self._handle_save_env(cb_id, chat_id, user_id, data, message_id)
             return True
         # Everything below needs a selected variable.
         name = str(detail.get("name") or "")
@@ -8310,9 +8502,7 @@ class TelegramBotHandler:
             self._railway_metrics())
         lines = ["👑 𝗣𝗿𝗶𝗺𝗲 𝗛𝗼𝘀𝘁𝗲𝗿𝘀 𝗛𝗼𝘀𝘁𝗶𝗻𝗴 👑", "━━━━━━━━━━━━━━"]
         if cost_info["cost"] is not None:
-            left = cost_info["left"]
-            left_text = f"${left:.2f}" if cost_info["left_exact"] else f"~${left:.2f}"
-            lines.append(f"💰 Credit left: {left_text}")
+            lines.append(_credit_left_line(cost_info))
             lines.append(f"💸 Hosting cost: ${cost_info['cost']:.2f} used")
         else:
             lines.append("💰 Credit left: could not read ⚠️")
@@ -8353,9 +8543,7 @@ class TelegramBotHandler:
             "━━━━━━━━━━━━━━",
             f"💸 Hosting cost: ${cost:.2f} used",
         ]
-        if left is not None:
-            left_text = f"${left:.2f}" if left_exact else f"~${left:.2f}"
-            lines.append(f"💰 Credit left: {left_text}")
+        lines.append(_credit_left_line({"left": left, "left_exact": left_exact}))
         lines.append(f"📦 Bot: {self._railway_status_line(deployment)}")
         if low_level >= 2:
             lines.append("")
@@ -8446,10 +8634,8 @@ class TelegramBotHandler:
             f"📅 Date: {now_bdt.strftime('%d %b %Y')} · {now_bdt.strftime('%I:%M %p')} (Dhaka)",
         ]
         if cost_info.get("cost") is not None:
-            left = cost_info.get("left")
-            left_text = (f"${left:.2f}" if cost_info.get("left_exact") else f"~${left:.2f}") if left is not None else "unknown"
             lines.append(f"💸 Hosting cost: ${cost_info['cost']:.2f} used")
-            lines.append(f"💰 Credit left: {left_text}")
+            lines.append(_credit_left_line(cost_info))
         else:
             lines.append("💸 Hosting cost: could not read ⚠️")
             if cost_info.get("error"):
@@ -13131,6 +13317,18 @@ class TelegramBotHandler:
                     self._user_state.pop(user_id, None)
                 await self.answer_callback(cb_id, "👑 Prime Hosters")
                 await self._send_railway_panel(chat_id, user_id, message_id=message_id)
+                return
+            if data in ("railway_datameter", "railway_datameter_refresh"):
+                if int(chat_id) != int(user_id):
+                    # real panel names: admin private chat only (leak guard)
+                    await self.answer_callback(cb_id, "Open in the bot's private chat.")
+                    return
+                self._stop_railway_log(user_id)
+                self._stop_railway_metrics(user_id)
+                await self.answer_callback(
+                    cb_id, "🔄 Updated" if data.endswith("refresh") else "📶 Data Meter")
+                await self._show(chat_id, self._data_meter_text(),
+                                 self._data_meter_keyboard(), message_id)
                 return
             if data == "railway_daily":
                 await self.answer_callback(cb_id, "📊 Daily Report")
@@ -19134,7 +19332,7 @@ class TelegramBotHandler:
             f"🕒 <b>Time:</b> <code>{ts_str}</code>",
             f"👥 <b>Total Users:</b> <b>{stats['total_users']}</b>",
             f"📞 <b>Total Numbers Taken:</b> <b>{stats['total_requests']}</b>",
-            f"📩 <b>Total OTP Codes:</b> <b>{stats['total_messages']}</b>",
+            f"📩 <b>Total OTP Codes:</b> <b>{stats['total_messages']}</b> <i>(user OTPs only now; console SMS not counted)</i>",
             f"💰 <b>Total Earnings:</b> <b>৳{stats['earned_bdt']:.2f}</b> (<code>${stats['earned_usd']:.5f}</code>)",
         ]
         if error_detail:
@@ -19767,7 +19965,7 @@ class TelegramBotHandler:
             f"Generated: {now_str}",
             "========================================",
             f"Total Users: {stats['total_users']}",
-            f"Total SMS: {stats['total_messages']}",
+            f"Total SMS: {stats['total_messages']} (user OTPs only now; console SMS not counted)",
             f"Pending Withdraw: {wd_totals['pending_count']} ({wd_totals['pending_bdt']:.2f} BDT)",
             f"All-Time Paid: {wd_totals['all_paid_bdt']:.2f} BDT",
             f"Min Withdraw: {self._get_min_withdraw():.1f} BDT",
@@ -20681,7 +20879,7 @@ class TelegramBotHandler:
                 f"• Available: <b>{stats['available_numbers']}</b>\n"
                 f"• Currently Assigned: <b>{stats['assigned_numbers']}</b>\n"
                 f"• Used (Burned): <b>{stats['used_numbers']}</b>\n"
-                f"• Total SMS Received: <b>{stats['total_messages']}</b>\n"
+                f"• Total SMS Received: <b>{stats['total_messages']}</b> <i>(user OTPs only now; console SMS not counted)</i>\n"
                 f"• Total Earnings: <b>৳{stats['earned_bdt']:.2f}</b> (<code>${stats['earned_usd']:.5f}</code>)"
             ),
             reply_markup=self._admin_kb(),

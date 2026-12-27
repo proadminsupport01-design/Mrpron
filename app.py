@@ -591,7 +591,9 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
                         # Prefer the range code (e.g. 26136XXX); masked numbers like 26136***12 break prefix math
                         rec_num = rng_val if any(ch.isdigit() for ch in rng_val) else num_val
                         if rec_num:
-                            db.add_radar_hit(
+                            # EgressFix: Live Radar only, in memory of this
+                            # running bot (no radar_hits row / Supabase).
+                            db.add_console_hit(
                                 _infer_radar_service(it, sms_val),
                                 rec_num,
                                 str(it.get("country") or rng_val or "Unknown"),
@@ -659,7 +661,68 @@ async def _daily_midnight_report_loop(bot: TelegramBotHandler, stop_event: async
 
 
 
-async def _process_ivas_message(bot, m) -> str:
+# ---- EgressFix 2026-12-27 (Prime: "console er hiseb korbe na") ----
+# Console SMS = panel feed SMS on a number no bot user holds. They still go
+# to the OTP group instantly, but are NOT saved/counted (no messages /
+# radar_hits / deliveries / seen rows -> nothing sent to Supabase). Group
+# dedupe is in memory; the last keys are handed to the next container at
+# shutdown. First poll after a start: a console SMS not already forwarded
+# goes to the group only if it is fresh (<=5 min), so a restart never
+# re-posts an old feed.
+_CONSOLE_PRIMED: dict[str, bool] = {}
+_CONSOLE_FRESH_S = 300
+
+
+def _console_ts_fresh(val: Any, max_age: int = _CONSOLE_FRESH_S) -> bool:
+    """True if a panel timestamp is within max_age seconds of now. Naive
+    times may be UTC or Bangladesh time: fresh if either reading is."""
+    import time as _t
+    now = _t.time()
+    if val in (None, ""):
+        return False
+    try:
+        f = float(str(val).strip())
+        if f > 1e12:
+            f /= 1000.0
+        if f > 1e9:
+            return -120 <= now - f <= max_age
+    except (TypeError, ValueError):
+        pass
+    sv = str(val).strip().replace("T", " ").replace("Z", "+00:00")
+    try:
+        dt = datetime.datetime.fromisoformat(sv)
+    except ValueError:
+        dt = None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%d/%m/%Y %H:%M:%S",
+                    "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %I:%M:%S %p", "%d-%m-%Y %I:%M:%S %p"):
+            try:
+                dt = datetime.datetime.strptime(sv[:22].strip(), fmt)
+                break
+            except ValueError:
+                continue
+        if dt is None:
+            return False
+    if dt.tzinfo is not None:
+        cands = [dt.timestamp()]
+    else:
+        cands = [dt.replace(tzinfo=datetime.timezone.utc).timestamp(),
+                 dt.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=6))).timestamp()]
+    return any(-120 <= now - c <= max_age for c in cands)
+
+
+def _console_should_forward(provider: str, key: str, ts_val: Any = None,
+                            live: bool = False) -> bool:
+    """Console dedupe (memory). Returns True exactly once per key, and only
+    when the SMS is new (not an old feed item seen right after a start)."""
+    if db.console_seen_has(key):
+        return False
+    if not live and not _CONSOLE_PRIMED.get(provider) and not _console_ts_fresh(ts_val):
+        db.console_seen_add(key)  # old feed after start: remember, don't post
+        return False
+    return True
+
+
+async def _process_ivas_message(bot, m, live: bool = False) -> str:
     """Deliver one IVAS SMS. Owner match BEFORE seen-mark (Prime
     2026-12-24: code arrived on panel, user+group got nothing — seen was
     marked before owner lookup, so a race/shape miss lost it forever).
@@ -755,6 +818,31 @@ async def _process_ivas_message(bot, m) -> str:
         except Exception as exc:
             logger.warning("ivas user inbox failed owner=%s: %s",
                            owner_id, exc)
+    if owner_id is None and group_on:
+        # Console SMS: no DB/Supabase write at all (EgressFix).
+        if not _console_should_forward("ivas", sms_key + ":group", rec_at, live):
+            return "seen"
+        db.console_seen_add(sms_key + ":group")
+        try:
+            db.add_console_hit(src, num, rng_name, "ivas")
+        except Exception:
+            pass
+        try:
+            g_txt, g_otp = format_otp_group_message(payload)
+            _gres = await bot.send_message(
+                TELEGRAM_LOG_CHAT_ID, g_txt,
+                reply_markup=otp_group_inline_keyboard(otp or g_otp, bot.bot_username),
+                message_thread_id=thread_id)
+            _ok = bool(_gres) and (_gres.get("ok", True) is not False)
+            logger.info("ivas console group forward sent ok=%s", _ok)
+            if not _ok:
+                db.console_seen_discard(sms_key + ":group")
+                return "group-retry"
+        except Exception as exc:
+            db.console_seen_discard(sms_key + ":group")
+            logger.warning("ivas group forward failed: %s", exc)
+            return "group-retry"
+        return "group"
     if group_on and not await asyncio.to_thread(
             db.is_sms_id_seen, sms_key + ":group"):
         async def _send_ivas_group() -> None:
@@ -892,6 +980,7 @@ async def _ivas_sync_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) ->
                                 await _process_ivas_message(bot, m)
                             except Exception as exc:
                                 logger.warning("ivas sms item error: %s", exc)
+                        _CONSOLE_PRIMED["ivas"] = True
                     if pending:
                         wait_s = 9
                         bot._ivas_poll_state = "9s code (6/min, budget 8/min)"
@@ -1011,9 +1100,7 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                             while len(seen_local) > 2000:
                                 seen_local.popitem(last=False)
 
-                            if not await asyncio.to_thread(db.mark_sms_id_seen, seen_key):
-                                return
-
+                            req_info = num_to_req.get(num)
                             rng_code = str(item.get("range") or "").strip()
                             country = str(item.get("country") or rng_code or "Unknown").strip()
                             payload = {
@@ -1022,8 +1109,31 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                                 "range_name": country,
                                 "message": msg_txt or final_otp or "",
                             }
+                            if not req_info:
+                                # EgressFix: console SMS -> OTP group only,
+                                # never saved/counted (memory dedupe).
+                                if not _console_should_forward("miahsms", seen_key, live=True):
+                                    return
+                                db.console_seen_add(seen_key)
+                                try:
+                                    await asyncio.to_thread(db.mark_console_sms, num, svc, country, "miahsms")
+                                except Exception:
+                                    pass
+                                if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
+                                    try:
+                                        group_text, g_otp = format_otp_group_message(payload)
+                                        async with tg_sem:
+                                            await bot.send_message(
+                                                TELEGRAM_LOG_CHAT_ID, group_text,
+                                                reply_markup=otp_group_inline_keyboard(final_otp or g_otp, bot.bot_username),
+                                                message_thread_id=thread_id)
+                                    except Exception as exc:
+                                        logger.warning("Failed to forward MiahSMS OTP to group: %s", exc)
+                                return
 
-                            req_info = num_to_req.get(num)
+                            if not await asyncio.to_thread(db.mark_sms_id_seen, seen_key):
+                                return
+
                             rate_bdt, rate_usd = _provider_rate(rng_code, num)
                             owner_id: int | None = None
                             user_earn = 0.0
@@ -1386,8 +1496,13 @@ async def _2oo9_console_loop(
                     if not rng or (not otp_val and not msg_txt):
                         return  # masked-only: retry next poll, never post 000000
                     hit_key = f"{provider_key}_c:{rng}:{sid}:{hit_time}:{msg_txt[:25]}"
-                    if not await asyncio.to_thread(db.mark_sms_id_seen, hit_key):
+                    # EgressFix: console feed -> group only, memory dedupe,
+                    # never saved/counted. Timed hits already pass the
+                    # start cutoff; untimed ones are only remembered on
+                    # the first poll after a start (no re-post).
+                    if not _console_should_forward(provider_key, hit_key, live=bool(hit_time)):
                         return
+                    db.console_seen_add(hit_key)
 
                     clean_digits = "".join(ch for ch in rng if ch.isdigit())
                     c_name = country_for_range(clean_digits or rng)
@@ -1412,24 +1527,14 @@ async def _2oo9_console_loop(
 
                     await asyncio.gather(
                         _send_hit_group(),
-                        asyncio.to_thread(
-                            db.save_message,
-                            rng,
-                            sid,
-                            msg_txt,
-                            otp_val,
-                            str(hit_time),
-                            c_disp,
-                            rate_bdt,
-                            rate_usd,
-                            None,
-                            0.0,
-                            provider_key,
-                        ),
+                        asyncio.to_thread(db.add_console_hit, sid, rng, c_disp, provider_key),
+                        return_exceptions=True,
                     )
 
                 if hits:
                     await asyncio.gather(*(_deliver_stex_hit(h) for h in hits), return_exceptions=True)
+                if isinstance(con_res, dict):
+                    _CONSOLE_PRIMED[provider_key] = True
 
         try:
             if provider_key == "voltx":
@@ -1482,6 +1587,51 @@ async def _mk_balance_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
             pass
 
 
+def _egress_category(url: str) -> str:
+    """Which outside service a request goes to (admin Data Meter only)."""
+    bot = getattr(app.state, "bot", None)
+    if bot is not None:
+        for attr, label in (("voltx", "VoltxSMS"), ("stex", "StexSMS"), ("ivas", "IVAS"),
+                            ("miahsms", "MiahSMS"), ("mk", "MK Network")):
+            base = str(getattr(getattr(bot, attr, None), "base_url", "") or "")
+            if base and url.startswith(base.rstrip("/")):
+                return label
+    host = url.split("://", 1)[-1].split("/", 1)[0].split(":")[0].lower()
+    if host.endswith("telegram.org"):
+        return "Telegram"
+    if "railway" in host:
+        return "Hosting API"
+    if "github" in host:
+        return "GitHub"
+    if "2oo9" in host:
+        return "StexSMS" if "/tness/" in url else ("VoltxSMS" if "/tnevs/" in url else "Stex/Voltx")
+    if "ivasms" in host:
+        return "IVAS"
+    if "miahsms" in host:
+        return "MiahSMS"
+    if "mknetwork" in host:
+        return "MK Network"
+    return "Other"
+
+
+async def _egress_meter_hook(request: httpx.Request) -> None:
+    """EgressFix: count approx bytes the bot sends (request line + headers +
+    body). TLS/TCP overhead not included. Never raises."""
+    try:
+        url = str(request.url)
+        size = len(request.method) + len(url) + 12
+        for k, v in request.headers.raw:
+            size += len(k) + len(v) + 4
+        try:
+            size += len(request.content)
+        except Exception:
+            size += int(request.headers.get("content-length") or 0)
+        from db import EGRESS
+        EGRESS.add(_egress_category(url), size)
+    except Exception:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if not TELEGRAM_BOT_TOKEN:
@@ -1491,7 +1641,8 @@ async def lifespan(app: FastAPI):
     stop_event = asyncio.Event()
     crash_error = ""
     limits = httpx.Limits(max_connections=300, max_keepalive_connections=100)
-    async with httpx.AsyncClient(timeout=35.0, limits=limits, trust_env=False) as client:
+    async with httpx.AsyncClient(timeout=35.0, limits=limits, trust_env=False,
+                                 event_hooks={"request": [_egress_meter_hook]}) as client:
         bot = TelegramBotHandler(db=db, client=client)
         app.state.http_client = client
         app.state.bot = bot
@@ -2182,7 +2333,8 @@ async def ivas_webhook(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="Invalid signature")
 
     delivery_id = request.headers.get("X-IVAS-Delivery", "")
-    if delivery_id and not await asyncio.to_thread(db.mark_delivery_seen, delivery_id):
+    # EgressFix: webhook retry dedupe in memory (no deliveries row).
+    if delivery_id and not db.console_seen_add("wh:" + delivery_id):
         return {"ok": True, "duplicate": True}
 
     try:
@@ -2210,7 +2362,7 @@ async def ivas_webhook(request: Request) -> dict[str, Any]:
                 or _payload.get("phone_number") or _payload.get("msisdn")
                 or isinstance(_payload.get("data"), dict)
                 or isinstance(_payload.get("message"), dict)):
-            await _process_ivas_message(bot, _payload)
+            await _process_ivas_message(bot, _payload, live=True)
 
     return {"ok": True}
 

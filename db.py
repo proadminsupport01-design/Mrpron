@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+import collections
 import contextlib
 import contextvars
 import threading
@@ -35,6 +36,93 @@ def _hybrid_row_factory(cursor: Any) -> Any:
     def _make(values: tuple[Any, ...]) -> _HybridRow:
         return _HybridRow(cols, values)
     return _make
+
+
+_BDT_OFFSET = 6 * 3600
+
+
+class EgressMeter:
+    """EgressFix 2026-12-27 (Railway Usage: 7 GB/day egress). Approximate
+    bytes this bot SENDS out, per category (Supabase sync, each panel,
+    Telegram, hosting API). Counts request sizes only (query/URL/headers/
+    body); TLS/TCP overhead is not included, so real egress is a bit higher.
+    In memory, resets on restart; 'today' resets at Bangladesh midnight."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.started_at = time.time()
+        self.total: dict[str, int] = {}
+        self.calls: dict[str, int] = {}
+        self.today: dict[str, int] = {}
+        self.today_calls: dict[str, int] = {}
+        self._day = self._bdt_day()
+        self.hosts: dict[str, str] = {}
+
+    @staticmethod
+    def _bdt_day() -> int:
+        return int((time.time() + _BDT_OFFSET) // 86400)
+
+    def add(self, cat: str, nbytes: int) -> None:
+        if nbytes <= 0:
+            return
+        with self._lock:
+            d = self._bdt_day()
+            if d != self._day:
+                self._day = d
+                self.today = {}
+                self.today_calls = {}
+            self.total[cat] = self.total.get(cat, 0) + int(nbytes)
+            self.calls[cat] = self.calls.get(cat, 0) + 1
+            self.today[cat] = self.today.get(cat, 0) + int(nbytes)
+            self.today_calls[cat] = self.today_calls.get(cat, 0) + 1
+
+    def set_host(self, host: str, label: str) -> None:
+        host = (host or "").strip().lower()
+        if host:
+            self.hosts[host] = label
+
+    def label_for_host(self, host: str) -> str:
+        host = (host or "").lower()
+        if host in self.hosts:
+            return self.hosts[host]
+        if host.endswith("telegram.org"):
+            return "Telegram"
+        if "railway" in host:
+            return "Hosting API"
+        if "github" in host:
+            return "GitHub"
+        for h, lab in self.hosts.items():
+            if host.endswith(h) or h.endswith(host):
+                return lab
+        return "Other"
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            if self._bdt_day() != self._day:
+                self._day = self._bdt_day()
+                self.today = {}
+                self.today_calls = {}
+            return {"started_at": self.started_at, "total": dict(self.total),
+                    "calls": dict(self.calls), "today": dict(self.today),
+                    "today_calls": dict(self.today_calls)}
+
+
+EGRESS = EgressMeter()
+
+
+def _param_bytes(params: Any) -> int:
+    n = 0
+    try:
+        for p in (params or ()):
+            if p is None:
+                n += 4
+            elif isinstance(p, (bytes, bytearray)):
+                n += len(p) + 4
+            else:
+                n += len(str(p).encode("utf-8", "ignore")) + 4
+    except TypeError:
+        pass
+    return n
 
 
 class _PgConnWrapper:
@@ -82,10 +170,21 @@ class _PgConnWrapper:
     def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> Any:
         if not sql.lstrip()[:6].upper().startswith("SELECT"):
             self._dirty = True
+        EGRESS.add("Supabase", len(sql) + _param_bytes(params) + 40)
         return self._conn.execute(self._translate_sql(sql), params)
+
+    def tx(self) -> Any:
+        """EgressFix: one atomic transaction (delete+insert of changed rows)."""
+        return self._conn.transaction()
 
     def executemany(self, sql: str, seq_of_params: list[tuple[Any, ...]]) -> Any:
         self._dirty = True
+        try:
+            _rows = list(seq_of_params)
+        except TypeError:
+            _rows = []
+        seq_of_params = _rows
+        EGRESS.add("Supabase", sum(len(sql) // 4 + _param_bytes(r) + 30 for r in _rows) + len(sql))
         with self._conn.cursor() as cur:
             cur.executemany(self._translate_sql(sql), seq_of_params)
             return cur
@@ -127,7 +226,11 @@ _PROTECTED_TABLES = {
 # settings push/restore (each instance writes them directly).
 _RUNTIME_KEYS = {"bot_running", "bot_started_id", "clean_shutdown_for", "clean_shutdown_at",
                  # ExactMatch 2026-12-26: liveness + last shutdown numbers
-                 "heartbeat_for", "heartbeat_at", "last_shutdown_snapshot"}
+                 "heartbeat_for", "heartbeat_at", "last_shutdown_snapshot",
+                 # EgressFix 2026-12-27: recent console SMS keys forwarded to
+                 # the OTP group (in memory only), handed to the next container
+                 # once at shutdown so a restart never re-posts them.
+                 "console_seen_keys"}
 # Critical (user code/balance/history): fast write-through loop ~1.5s.
 _CRITICAL_TABLES = _PROTECTED_TABLES
 # Append-style tables: push only NEW local rows (rowid watermark), not the
@@ -157,6 +260,23 @@ _ID_SEQ_TABLES = ("messages", "user_logs", "radar_hits", "withdraw_requests", "n
 # ms*100): a rowid watermark skipped MK rows forever (live "Numbers -2").
 # Push these by key + change signature (also pushes status updates).
 _KEYED_TABLES = {"mk_requests": ("request_id",)}
+# EgressFix 2026-12-27 (Railway Usage: Egress 7.06 GB/day, $0.34/day):
+# numbers / ranges / ON-OFF tables were pushed as DELETE whole table + INSERT
+# every row whenever anything touched them (every ~5s, console SMS touched
+# `numbers` each time). Now only rows that are new/changed/removed versus
+# what Supabase holds are sent. Supabase state per row is remembered as a
+# signature, seeded from what restore/handover READ from Supabase (reads are
+# ingress = free) and re-checked every 30 min.
+_DIFF_PK = {
+    "numbers": ("number",), "hidden_ranges": ("range_code",),
+    "hidden_services": ("service_name",), "enabled_services": ("service_name",),
+    "enabled_ranges": ("range_code",), "enabled_service_ranges": ("service_name", "range_code"),
+    "dynamic_ranges": ("range_code",), "custom_user_rates": ("range_code",),
+    "custom_ranges": ("id",),
+    # protected tables: changed rows only, never deleted remotely
+    "settings": ("key",), "users": ("user_id",),
+}
+_RECONCILE_EVERY = 1800.0
 _MULTI_ROWS = 250          # rows per multi-row INSERT statement
 _STUCK_RETRY = 200         # stuck rows retried per cycle
 _RESTORE_PAGE = 20000      # big tables restored in id pages (8s statement timeout)
@@ -277,6 +397,18 @@ class BotDatabase:
         self._id_int: dict[str, bool] = {}
         self._flushing: bool = False
         self._restore_max_id: dict[str, int] = {}
+        # EgressFix: what Supabase holds per row (signature). None = unknown
+        # -> next push does one exact full replace, then diff from there.
+        self._remote_sig: dict[str, dict[tuple, str] | None] = {t: None for t in _DIFF_PK}
+        self._last_reconcile: float = time.monotonic()
+        self._pos_flush_at: float = time.monotonic()
+        self._flush_all: bool = False
+        self.diff_stats: dict[str, int] = {"rows_sent": 0, "rows_deleted": 0, "full_pushes": 0,
+                                           "skipped_same": 0}
+        # Console SMS (numbers no bot user holds): forwarded to the OTP
+        # group, never saved/counted (Prime 2026-12-27). Dedupe in memory.
+        self._console_seen: "collections.OrderedDict[str, None]" = collections.OrderedDict()
+        self._console_lock = threading.Lock()
         self._init_schema()
         self._nh_set_off(True)   # restore/boot writes are not history
         self._dirty_tables.clear()
@@ -295,6 +427,7 @@ class BotDatabase:
                       "starting on local data", flush=True)
             else:
                 print("[watchdog] Supabase restore done", flush=True)
+            self._load_console_seen()
         # Speed: shob setting/ON-OFF list start ei memory te load, click e DB trip lagbe na
         try:
             with self._connect() as conn:
@@ -396,6 +529,9 @@ class BotDatabase:
                             local_cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
                             if not local_cols:
                                 continue
+                            if table in _DIFF_PK:
+                                # EgressFix: remember exactly what Supabase has
+                                self._seed_remote_sig(table, rows, local_cols)
                             if table in _PROTECTED_TABLES:
                                 # User code/balance/history: DELETE na,
                                 # union-merge (local notun + remote purono
@@ -448,6 +584,252 @@ class BotDatabase:
         finally:
             self._restore_running=False
             self._restore_thread_ident = None
+
+    # ---------------- EgressFix helpers (2026-12-27) ----------------
+    @staticmethod
+    def _tok(v: Any) -> str:
+        if v is None:
+            return "\x00"
+        if isinstance(v, bool):
+            v = int(v)
+        if isinstance(v, (int, float)):
+            f = float(v)
+            return str(int(f)) if f.is_integer() and abs(f) < 1e15 else repr(f)
+        if isinstance(v, (bytes, bytearray, memoryview)):
+            return bytes(v).hex()
+        sv = str(v)
+        if "." in sv and len(sv) < 40:
+            try:
+                f = float(sv)
+                return str(int(f)) if f.is_integer() and abs(f) < 1e15 else repr(f)
+            except ValueError:
+                pass
+        return sv
+
+    @staticmethod
+    def _rget(row: Any, c: str) -> Any:
+        try:
+            return row[c]
+        except (KeyError, IndexError):
+            return None
+
+    def _row_sig(self, row: Any, cols: list[str]) -> str:
+        return "\x1f".join(self._tok(self._rget(row, c)) for c in cols)
+
+    def _pk_of(self, table: str, row: Any) -> tuple:
+        return tuple(str(self._rget(row, c)) for c in _DIFF_PK[table])
+
+    def _local_cols(self, table: str) -> list[str]:
+        with self._connect() as conn:
+            return [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+
+    def _seed_remote_sig(self, table: str, rows: list, local_cols: list[str] | None = None) -> None:
+        """Remember what Supabase holds for a table (from rows READ from it)."""
+        if table not in _DIFF_PK:
+            return
+        cols = local_cols or self._local_cols(table)
+        sig: dict[tuple, str] = {}
+        for r in rows or []:
+            if table == "settings" and str(self._rget(r, "key")) in _RUNTIME_KEYS:
+                continue
+            sig[self._pk_of(table, r)] = self._row_sig(r, cols)
+        self._remote_sig[table] = sig
+
+    @staticmethod
+    def _pg_tx(pg: Any) -> Any:
+        tx = getattr(pg, "tx", None)
+        return tx() if callable(tx) else contextlib.nullcontext()
+
+    def _push_diff(self, pg: Any, table: str) -> None:
+        """Non-protected table: send only new/changed rows and delete only
+        rows removed locally. Unknown remote state -> one exact replace."""
+        pk = _DIFF_PK[table]
+        with self._connect() as conn:
+            cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+            rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+        remote = self._remote_sig.get(table)
+        if remote is None:
+            with self._pg_tx(pg):
+                pg.execute(f"DELETE FROM {table}")
+                if rows:
+                    self._pg_insert_multi(pg, table, cols, [tuple(r[c] for c in cols) for r in rows])
+            self._remote_sig[table] = {self._pk_of(table, r): self._row_sig(r, cols) for r in rows}
+            self.diff_stats["full_pushes"] += 1
+            self.diff_stats["rows_sent"] += len(rows)
+            return
+        cur: dict[tuple, tuple[str, Any]] = {}
+        for r in rows:
+            cur[self._pk_of(table, r)] = (self._row_sig(r, cols), r)
+        removed = [k for k in remote if k not in cur]
+        changed = [(k, sg, r) for k, (sg, r) in cur.items() if remote.get(k) != sg]
+        if table == "numbers" and changed and ("ivas_pos" in cols or "added_at" in cols):
+            # IVAS list position shifts for many numbers whenever one stock
+            # number comes/goes; it only matters for serial order after a
+            # restart (stock sync re-sets it within ~75s anyway). Position-
+            # only changes go every 20 min and at shutdown, not every 5s.
+            # Same for added_at (IVAS stock sync re-stamps every available
+            # number each ~75s = "still on panel" time, used by cleanup).
+            vol = {cols.index(c) for c in ("ivas_pos", "added_at") if c in cols}
+            now_m = time.monotonic()
+            if not self._flush_all and now_m - self._pos_flush_at < 1200:
+                def _core(sig: str) -> list[str]:
+                    return [x for i, x in enumerate(sig.split("\x1f")) if i not in vol]
+                changed = [c for c in changed if c[0] not in remote
+                           or _core(remote[c[0]]) != _core(c[1])]
+            else:
+                self._pos_flush_at = now_m
+        if not removed and not changed:
+            self.diff_stats["skipped_same"] += 1
+            return
+        gone = removed + [k for k, _, _ in changed if k in remote]
+        with self._pg_tx(pg):
+            for i in range(0, len(gone), 400):
+                chunk = gone[i:i + 400]
+                if len(pk) == 1:
+                    pg.execute(f"DELETE FROM {table} WHERE {pk[0]} IN ({','.join('?' * len(chunk))})",
+                               tuple(k[0] for k in chunk))
+                else:
+                    one = "(" + ",".join("?" * len(pk)) + ")"
+                    flat: list[Any] = []
+                    for k in chunk:
+                        flat.extend(k)
+                    pg.execute(f"DELETE FROM {table} WHERE ({','.join(pk)}) IN ("
+                               + ",".join([one] * len(chunk)) + ")", tuple(flat))
+            if changed:
+                self._pg_insert_multi(pg, table, cols, [tuple(r[c] for c in cols) for _, _, r in changed])
+        for k in removed:
+            remote.pop(k, None)
+        for k, sg, _ in changed:
+            remote[k] = sg
+        self.diff_stats["rows_sent"] += len(changed)
+        self.diff_stats["rows_deleted"] += len(removed)
+
+    def _diff_changed_rows(self, table: str) -> tuple[list[str], list[Any]]:
+        """Protected settings/users: local rows that differ from Supabase."""
+        remote = self._remote_sig.get(table) or {}
+        with self._connect() as conn:
+            cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+            rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+        out = []
+        for r in rows:
+            if table == "settings" and str(r["key"]) in _RUNTIME_KEYS:
+                continue
+            if remote.get(self._pk_of(table, r)) != self._row_sig(r, cols):
+                out.append(r)
+        return cols, out
+
+    def reconcile_remote(self) -> dict[str, int]:
+        """Every 30 min: re-read Supabase (ingress, free) for the diff tables
+        so any drift is found and fixed by the next push."""
+        out: dict[str, int] = {}
+        if not self._is_pg or not self._restore_complete or not self.handover_done:
+            return out
+        if not self._push_lock.acquire(timeout=5):
+            return out
+        try:
+            with self._pg_connect() as pg:
+                for t in _DIFF_PK:
+                    try:
+                        rows = pg.execute(f"SELECT * FROM {t}").fetchall()
+                    except Exception as exc:
+                        if self._is_conn_error(exc):
+                            raise
+                        continue
+                    before = self._remote_sig.get(t)
+                    self._seed_remote_sig(t, rows)
+                    cols, diff = None, 0
+                    if t in ("settings", "users"):
+                        _, ch = self._diff_changed_rows(t)
+                        diff = len(ch)
+                    else:
+                        cols = self._local_cols(t)
+                        with self._connect() as conn:
+                            loc = {self._pk_of(t, r): self._row_sig(r, cols)
+                                   for r in conn.execute(f"SELECT * FROM {t}").fetchall()}
+                        rem = self._remote_sig.get(t) or {}
+                        diff = sum(1 for k, v in loc.items() if rem.get(k) != v) + \
+                            sum(1 for k in rem if k not in loc)
+                    if diff:
+                        out[t] = diff
+                        with self._dirty_lock:
+                            self._dirty_tables.add(t)
+        except Exception as exc:
+            print(f"[sync] reconcile failed: {exc}", flush=True)
+        finally:
+            self._last_reconcile = time.monotonic()
+            self._push_lock.release()
+        if out:
+            print(f"[sync] reconcile: fixing {out}", flush=True)
+        return out
+
+    # ---- console SMS: forwarded, never saved (Prime 2026-12-27) ----
+    def console_seen_has(self, key: str) -> bool:
+        if not key:
+            return False
+        with self._console_lock:
+            if key in self._console_seen:
+                return True
+        # Keys saved by older versions stay valid (read only, no write).
+        try:
+            return self.is_sms_id_seen(key)
+        except Exception:
+            return False
+
+    def console_seen_add(self, key: str) -> bool:
+        """True if new. Memory only (no DB row, nothing sent to Supabase)."""
+        if not key:
+            return True
+        with self._console_lock:
+            if key in self._console_seen:
+                return False
+            self._console_seen[key] = None
+            while len(self._console_seen) > 20000:
+                self._console_seen.popitem(last=False)
+        return True
+
+    def console_seen_discard(self, key: str) -> None:
+        with self._console_lock:
+            self._console_seen.pop(key, None)
+
+    def console_seen_export(self, n: int = 600) -> str:
+        with self._console_lock:
+            keys = list(self._console_seen.keys())[-n:]
+        return json.dumps(keys, separators=(",", ":"))
+
+    def _load_console_seen(self) -> None:
+        raw = (self.prev_runtime or {}).get("console_seen_keys") or ""
+        try:
+            keys = json.loads(raw) if raw else []
+        except (TypeError, ValueError):
+            keys = []
+        with self._console_lock:
+            for k in keys if isinstance(keys, list) else []:
+                self._console_seen[str(k)] = None
+
+    def mark_console_sms(self, number: str, source: str, range_name: str, provider: str) -> None:
+        """Console SMS bookkeeping WITHOUT saving/counting it: the stock
+        number is still flagged as having received an SMS (so a number
+        used on the panel never goes to a user; changes 1 numbers row only
+        if it was not flagged yet) and Live Radar sees it in memory."""
+        clean = str(number or "").strip().lstrip("+")
+        if clean:
+            with self._connect() as conn:
+                conn.execute("UPDATE numbers SET has_received_sms = 1 "
+                             "WHERE number = ? AND COALESCE(has_received_sms,0) = 0", (clean,))
+        self.add_console_hit(source, clean, range_name, provider)
+
+    def add_console_hit(self, source: str, number: str, range_name: str, provider: str) -> None:
+        """Live Radar / hot countries only: kept inside this running bot for
+        6h (local table, never synced, gone after restart)."""
+        now = int(time.time())
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO console_live (source, number, range_name, provider, created_at) VALUES (?, ?, ?, ?, ?)",
+                (source or "Unknown", str(number or "").strip().lstrip("+"), range_name or "Unknown",
+                 provider or "", now))
+            if now % 60 == 0 or not getattr(self, "_cl_pruned", 0) or now - self._cl_pruned > 300:
+                conn.execute("DELETE FROM console_live WHERE created_at < ?", (now - 6 * 3600,))
+                self._cl_pruned = now
 
     # ---------------- NoDataLoss helpers (2026-12-26) ----------------
     def _local_max_rowids(self) -> dict[str, int]:
@@ -968,42 +1350,63 @@ class BotDatabase:
         if table in _INCR_TABLES and self._wm_ready:
             self._push_incremental(pg, table)
             return
-        with self._connect() as conn:
-            rows = conn.execute(f"SELECT * FROM {table}").fetchall()
-        if not rows:
-            return  # local khali hole remote history te hat na
-        cols = list(rows[0].keys())
-        if table == "users":
-            remote = {int(r["user_id"]): r for r in pg.execute("SELECT user_id, balance_bdt FROM users").fetchall()}
-            ph = ",".join("?" * len(cols))
-            upd = ",".join(f"{c}=EXCLUDED.{c}" for c in cols if c != "user_id")
+        if table in ("users", "settings"):
+            # EgressFix: only rows that changed versus Supabase are sent
+            # (was: every user / every setting, one statement each, on any
+            # change). Same guards as before on the rows that are sent.
+            cols, rows = self._diff_changed_rows(table)
+            if not rows:
+                return  # nothing changed (or local khali: remote e hat na)
+            remote_sig = self._remote_sig.get(table)
+            if remote_sig is None:
+                remote_sig = {}
+                self._remote_sig[table] = remote_sig
+            if table == "users":
+                ids = [int(r["user_id"]) for r in rows]
+                remote: dict[int, Any] = {}
+                for i in range(0, len(ids), 400):
+                    ch = ids[i:i + 400]
+                    for x in pg.execute("SELECT user_id, balance_bdt FROM users WHERE user_id IN ("
+                                        + ",".join("?" * len(ch)) + ")", tuple(ch)).fetchall():
+                        remote[int(x["user_id"])] = x
+                ph = ",".join("?" * len(cols))
+                upd = ",".join(f"{c}=EXCLUDED.{c}" for c in cols if c != "user_id")
+                for r in rows:
+                    vals = [r[c] for c in cols]
+                    # Local 0 diye remote positive balance muche na.
+                    if "balance_bdt" in cols and float(r["balance_bdt"] or 0) == 0 \
+                            and int(r["user_id"]) in remote \
+                            and float(remote[int(r["user_id"])]["balance_bdt"] or 0) > 0:
+                        vals[cols.index("balance_bdt")] = remote[int(r["user_id"])]["balance_bdt"]
+                    pg.execute(
+                        f"INSERT INTO users ({','.join(cols)}) VALUES ({ph}) "
+                        f"ON CONFLICT (user_id) DO UPDATE SET {upd}", tuple(vals))
+                    remote_sig[self._pk_of("users", r)] = self._row_sig(r, cols)
+                return
+            earned = [str(r["key"]) for r in rows if str(r["key"]).startswith("total_earned")]
+            remote_v: dict[str, Any] = {}
+            if earned:
+                remote_v = {str(x["key"]): x["value"] for x in pg.execute(
+                    "SELECT key, value FROM settings WHERE key IN (" + ",".join("?" * len(earned)) + ")",
+                    tuple(earned)).fetchall()}
             for r in rows:
-                vals = [r[c] for c in cols]
-                # Local 0 diye remote positive balance muche na.
-                if "balance_bdt" in cols and float(r["balance_bdt"] or 0) == 0 \
-                        and int(r["user_id"]) in remote \
-                        and float(remote[int(r["user_id"])]["balance_bdt"] or 0) > 0:
-                    vals[cols.index("balance_bdt")] = remote[int(r["user_id"])]["balance_bdt"]
-                pg.execute(
-                    f"INSERT INTO users ({','.join(cols)}) VALUES ({ph}) "
-                    f"ON CONFLICT (user_id) DO UPDATE SET {upd}", tuple(vals))
-            return
-        if table == "settings":
-            remote = {str(r["key"]): r["value"] for r in pg.execute("SELECT key, value FROM settings").fetchall()}
-            for r in rows:
-                if str(r["key"]) in _RUNTIME_KEYS:
-                    continue
                 val = r["value"]
-                if str(r["key"]).startswith("total_earned") and str(r["key"]) in remote:
+                if str(r["key"]) in remote_v:
                     try:
-                        val = str(max(float(val), float(remote[str(r["key"])])))
+                        val = str(max(float(val), float(remote_v[str(r["key"])])))
                     except (TypeError, ValueError):
                         pass
                 pg.execute(
                     "INSERT INTO settings (key, value) VALUES (?,?) "
                     "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
                     (r["key"], val))
+                remote_sig[self._pk_of("settings", r)] = self._row_sig(r, cols)
             return
+        with self._connect() as conn:
+            rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+        if not rows:
+            return  # local khali hole remote history te hat na
+        cols = list(rows[0].keys())
         if table in _NATURAL_KEYS:
             # id>max watermark na (local id reset hole notun code hariye
             # jeto): natural key diye missing row-i push.
@@ -1074,6 +1477,11 @@ class BotDatabase:
                             else:
                                 self.sync_errors.pop(table, None)
                             continue
+                        if table in _DIFF_PK:
+                            # EgressFix: only new/changed/removed rows.
+                            self._push_diff(pg, table)
+                            self.sync_errors.pop(table, None)
+                            continue
                         with self._connect() as conn:
                             rows = conn.execute(f"SELECT * FROM {table}").fetchall()
                         pg.execute(f"DELETE FROM {table}")
@@ -1117,6 +1525,8 @@ class BotDatabase:
                 continue
             # Non-critical tables (numbers/ranges/ON-OFF) every 5s.
             self._push_to_supabase(exclude=_CRITICAL_TABLES)
+            if time.monotonic() - self._last_reconcile > _RECONCILE_EVERY:
+                self.reconcile_remote()
             # ExactMatch: active instance heartbeat, so a new container can
             # tell "old one still running (deploy)" from "old one crashed".
             if self._is_pg and self.handover_done and not getattr(self, '_stopped', False):
@@ -1176,6 +1586,9 @@ class BotDatabase:
             print("[sync] final flush skipped: instance was never active", flush=True)
             return False
         ok = True
+        self._flush_all = True   # EgressFix: deferred IVAS positions too
+        with self._dirty_lock:
+            self._dirty_tables.add("numbers")
         for attempt in range(6):
             left = deadline - time.monotonic()
             if left <= 0.3:
@@ -1191,7 +1604,10 @@ class BotDatabase:
             ok = False
         self._stopped = True
         _vals = {"bot_running": "0", "clean_shutdown_for": self.instance_id,
-                 "clean_shutdown_at": str(int(time.time()))}
+                 "clean_shutdown_at": str(int(time.time())),
+                 # EgressFix: console SMS already posted to the OTP group
+                 # (memory only) -> next container never re-posts them.
+                 "console_seen_keys": self.console_seen_export(1500)}
         if snapshot is not None:
             _snap = dict(snapshot)
             _snap["for"] = self.instance_id
@@ -1333,6 +1749,14 @@ class BotDatabase:
                 withdraws = pg.execute("SELECT * FROM withdraw_requests").fetchall()
                 replace = {t: pg.execute(f"SELECT * FROM {t}").fetchall()
                            for t in _SYNC_TABLES if t not in _PROTECTED_TABLES}
+                try:
+                    _ck = pg.execute("SELECT value FROM settings WHERE key='console_seen_keys'").fetchone()
+                    if _ck:
+                        self.prev_runtime = dict(self.prev_runtime or {})
+                        self.prev_runtime["console_seen_keys"] = str(_ck["value"])
+                        self._load_console_seen()
+                except Exception:
+                    pass
             self._suppress_dirty = True
             self._nh_set_off(True)
             try:
@@ -1386,6 +1810,12 @@ class BotDatabase:
             finally:
                 self._suppress_dirty = False
                 self._nh_set_off(False)
+            # EgressFix: Supabase now holds exactly these rows.
+            for t, rows in replace.items():
+                if t in _DIFF_PK:
+                    self._seed_remote_sig(t, rows)
+            self._seed_remote_sig("users", remote_users)
+            self._seed_remote_sig("settings", remote_settings)
             # Everything local now exists in Supabase: nothing to push back.
             self._init_watermarks(self._local_max_rowids(), full=False)
             with self._dirty_lock:
@@ -1665,6 +2095,17 @@ class BotDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_radar_hits_created
                     ON radar_hits (created_at);
+
+                CREATE TABLE IF NOT EXISTS console_live (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL DEFAULT 'Unknown',
+                    number TEXT NOT NULL DEFAULT '',
+                    range_name TEXT NOT NULL DEFAULT 'Unknown',
+                    provider TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_console_live_created
+                    ON console_live (created_at);
                 """
             )
             self._migrate_columns(conn)
@@ -2274,7 +2715,7 @@ class BotDatabase:
                     FROM numbers n
                     LEFT JOIN (
                         SELECT range_name, COUNT(*) AS hits
-                        FROM messages
+                        FROM (SELECT source, range_name, created_at FROM messages UNION ALL SELECT source, range_name, created_at FROM console_live) t0
                         WHERE LOWER(source) LIKE ? AND created_at >= ?
                         GROUP BY range_name
                     ) t ON t.range_name = n.range_name
@@ -2828,7 +3269,7 @@ class BotDatabase:
                     """
                     SELECT m.source, m.range_name, COUNT(*) AS sms_count,
                            COALESCE(a.avail, 0) AS available_numbers
-                    FROM messages m
+                    FROM (SELECT source, range_name, created_at FROM messages UNION ALL SELECT source, range_name, created_at FROM console_live) m
                     LEFT JOIN (
                         SELECT range_name, COUNT(*) AS avail
                         FROM numbers
@@ -2847,7 +3288,7 @@ class BotDatabase:
             top_services = conn.execute(
                 """
                 SELECT source, COUNT(*) AS sms_count
-                FROM messages
+                FROM (SELECT source, range_name, created_at FROM messages UNION ALL SELECT source, range_name, created_at FROM console_live) t0
                 WHERE created_at >= ?
                 GROUP BY source
                 ORDER BY sms_count DESC
@@ -2863,7 +3304,7 @@ class BotDatabase:
                     """
                     SELECT m.range_name, COUNT(*) AS sms_count,
                            COALESCE(a.avail, 0) AS available_numbers
-                    FROM messages m
+                    FROM (SELECT source, range_name, created_at FROM messages UNION ALL SELECT source, range_name, created_at FROM console_live) m
                     LEFT JOIN (
                         SELECT range_name, COUNT(*) AS avail
                         FROM numbers
@@ -2907,6 +3348,8 @@ class BotDatabase:
                     SELECT source, number, range_name, provider, created_at FROM messages
                     UNION ALL
                     SELECT source, number, range_name, provider, created_at FROM radar_hits
+                    UNION ALL
+                    SELECT source, number, range_name, provider, created_at FROM console_live
                 ) t
                 WHERE created_at >= ?
                 GROUP BY source, number, range_name, provider
