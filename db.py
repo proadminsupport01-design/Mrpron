@@ -147,6 +147,19 @@ _NATURAL_KEYS = {
     "number_events": ("number", "event", "user_id", "created_at"),
 }
 _UID_TABLES = {"messages", "number_events"}
+# SyncFix 2026-12-27 (live: Supabase messages stuck at 148688 since 12-26):
+# old full pushes wrote explicit ids, so the Supabase id sequence stayed far
+# behind MAX(id) and every insert without id hit "duplicate key (id)=(n)";
+# each failed batch moved the sequence by only 1. Repair the sequence first.
+_ID_SEQ_TABLES = ("messages", "user_logs", "radar_hits", "withdraw_requests", "number_events")
+# Tables whose SQLite rowid IS the primary key (INTEGER PRIMARY KEY) and the
+# key does not grow in order (MK request ids are small, other panels use
+# ms*100): a rowid watermark skipped MK rows forever (live "Numbers -2").
+# Push these by key + change signature (also pushes status updates).
+_KEYED_TABLES = {"mk_requests": ("request_id",)}
+_MULTI_ROWS = 250          # rows per multi-row INSERT statement
+_STUCK_RETRY = 200         # stuck rows retried per cycle
+_RESTORE_PAGE = 20000      # big tables restored in id pages (8s statement timeout)
 
 
 class _LocalConn:
@@ -255,6 +268,15 @@ class BotDatabase:
         self.sync_pending: bool = False
         self.sync_error: str = ''
         self._pg_ensured: bool = False
+        # SyncFix: per-table push errors, rows that failed alone (kept and
+        # retried, never skipped), keyed-table change signatures.
+        self.sync_errors: dict[str, str] = {}
+        self._stuck: dict[str, dict[int, str]] = {}
+        self._keyed_sig: dict[str, dict[Any, str]] = {}
+        self._explicit_id: dict[str, bool] = {}
+        self._id_int: dict[str, bool] = {}
+        self._flushing: bool = False
+        self._restore_max_id: dict[str, int] = {}
         self._init_schema()
         self._nh_set_off(True)   # restore/boot writes are not history
         self._dirty_tables.clear()
@@ -360,6 +382,15 @@ class BotDatabase:
                         print(f"[sync] restore {table} failed: {exc}", flush=True)
                         _failed.append(table)
                         continue
+                    if table in _ID_SEQ_TABLES:
+                        # SyncFix: handover later pulls every row the old
+                        # container pushes after this (by id, not only by
+                        # time: a backlog can hold rows older than 15 min).
+                        try:
+                            self._restore_max_id[table] = max((int(r["id"]) for r in rows
+                                                               if r["id"] is not None), default=0)
+                        except (TypeError, ValueError, KeyError):
+                            pass
                     try:
                         with self._connect() as conn:
                             local_cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
@@ -401,7 +432,7 @@ class BotDatabase:
                 if self._live_writes_during_restore == 0:
                     self._init_watermarks(self._local_max_rowids(), full=False)
                 else:
-                    self._init_watermarks(_w0, full=False)
+                    self._init_watermarks(_w0, full=False, keyed_from_local=False)
                 self._restore_complete=True
             with self._dirty_lock:
                 _keep = {t for t in self._dirty_tables if t in _CRITICAL_TABLES} \
@@ -432,10 +463,308 @@ class BotDatabase:
             pass
         return out
 
-    def _init_watermarks(self, marks: dict[str, int], full: bool) -> None:
+    def _init_watermarks(self, marks: dict[str, int], full: bool, keyed_from_local: bool | None = None) -> None:
         for t in _INCR_TABLES:
             self._wm[t] = 0 if full else int(marks.get(t, 0))
+        # SyncFix: keyed tables (mk_requests) remember what Supabase already
+        # has; full / unsure => empty map => everything is upserted once.
+        if keyed_from_local is None:
+            keyed_from_local = not full
+        for t in _KEYED_TABLES:
+            sigs: dict[Any, str] = {}
+            if keyed_from_local:
+                try:
+                    with self._connect() as conn:
+                        for r in conn.execute(f"SELECT * FROM {t}").fetchall():
+                            sigs[self._keyed_key(t, r)] = self._keyed_sig_of(r)
+                except Exception:
+                    sigs = {}
+            self._keyed_sig[t] = sigs
+        self._stuck = {}
         self._wm_ready = True
+
+    # ---------------- SyncFix (2026-12-27) ----------------
+    @staticmethod
+    def _keyed_key(table: str, row: Any) -> Any:
+        kc = _KEYED_TABLES[table]
+        return tuple(str(row[c]) for c in kc)
+
+    @staticmethod
+    def _keyed_sig_of(row: Any) -> str:
+        return "\x1f".join("" if row[c] is None else str(row[c]) for c in row.keys())
+
+    @staticmethod
+    def _is_conn_error(exc: BaseException) -> bool:
+        name = type(exc).__name__
+        if name in ("OperationalError", "InterfaceError", "PoolTimeout", "PoolClosed",
+                    "ConnectionTimeout", "ConnectionError", "TimeoutError", "QueryCanceled"):
+            return True
+        low = str(exc).lower()
+        return ("connection" in low and ("closed" in low or "lost" in low or "refused" in low)) \
+            or "server closed" in low or "statement timeout" in low
+
+    def _pg_insert_multi(self, pg: Any, table: str, cols: list[str], rows: list[tuple],
+                         suffix: str = "") -> None:
+        """One multi-row INSERT per _MULTI_ROWS rows (one round trip each)."""
+        if not rows:
+            return
+        one = "(" + ",".join("?" * len(cols)) + ")"
+        for i in range(0, len(rows), _MULTI_ROWS):
+            chunk = rows[i:i + _MULTI_ROWS]
+            flat: list[Any] = []
+            for r in chunk:
+                flat.extend(r)
+            pg.execute(f"INSERT INTO {table} ({','.join(cols)}) VALUES "
+                       + ",".join([one] * len(chunk)) + (" " + suffix if suffix else ""), tuple(flat))
+
+    def _pg_id_setup(self, pg: Any, table: str) -> None:
+        """Detect how Supabase gives ids to new rows of an id table and repair
+        a sequence that is behind MAX(id) (the 2026-12-26 stuck-sync cause)."""
+        try:
+            info = pg.execute(
+                "SELECT data_type, column_default FROM information_schema.columns "
+                "WHERE table_name=? AND column_name='id'", (table,)).fetchone()
+        except Exception:
+            info = None
+        if info is None:
+            return
+        dtype = str(info["data_type"] or "").lower()
+        self._id_int[table] = any(x in dtype for x in ("int", "numeric", "serial"))
+        seq = None
+        try:
+            r = pg.execute("SELECT pg_get_serial_sequence(?, 'id') AS s", (table,)).fetchone()
+            seq = r["s"] if r is not None else None
+        except Exception:
+            seq = None
+        if not seq:
+            # No sequence/identity: id must be given explicitly (MAX+1).
+            self._explicit_id[table] = info["column_default"] is None
+            return
+        self._explicit_id[table] = False
+        try:
+            mx = pg.execute(f"SELECT COALESCE(MAX(id),0) AS m FROM {table}").fetchone()["m"]
+            lv = pg.execute(f"SELECT last_value AS v, is_called AS c FROM {seq}").fetchone()
+            nxt = int(lv["v"]) + (1 if lv["c"] else 0)
+            if int(mx or 0) >= nxt:
+                pg.execute("SELECT setval(?, ?, true)", (seq, int(mx)))
+                print(f"[sync] {table}: id sequence was behind (next {nxt} <= max {mx}), repaired", flush=True)
+        except Exception as exc:
+            print(f"[sync] {table}: sequence check failed: {exc}", flush=True)
+
+    def _insert_new_rows(self, pg: Any, table: str, ins_cols: list[str], rows: list[Any]) -> list[tuple[int, str]]:
+        """Insert natural-key rows (no local id). Returns [(rowid, error)] of
+        rows that failed on their own; raises on connection/systemic errors."""
+        if not rows:
+            return []
+        explicit = bool(self._explicit_id.get(table))
+
+        def _vals(chunk: list[Any]) -> tuple[list[str], list[tuple]]:
+            if not explicit:
+                return ins_cols, [tuple(r[c] for c in ins_cols) for r in chunk]
+            if self._id_int.get(table, True):
+                mx = pg.execute(f"SELECT COALESCE(MAX(id),0) AS m FROM {table}").fetchone()["m"]
+            else:
+                mx = pg.execute(f"SELECT COALESCE(MAX(CAST(id AS BIGINT)),0) AS m FROM {table} "
+                                "WHERE id ~ '^[0-9]+$'").fetchone()["m"]
+            base = int(mx or 0)
+            return ["id"] + ins_cols, [(base + i + 1,) + tuple(r[c] for c in ins_cols)
+                                       for i, r in enumerate(chunk)]
+
+        def _put(chunk: list[Any]) -> None:
+            cols, vals = _vals(chunk)
+            self._pg_insert_multi(pg, table, cols, vals)
+
+        failed: list[tuple[int, str]] = []
+        for i in range(0, len(rows), _MULTI_ROWS):
+            chunk = rows[i:i + _MULTI_ROWS]
+            try:
+                _put(chunk)
+                continue
+            except Exception as exc:
+                if self._is_conn_error(exc):
+                    raise
+                first = exc
+            # Repair ids once, retry the whole chunk.
+            self._pg_id_setup(pg, table)
+            try:
+                _put(chunk)
+                continue
+            except Exception as exc:
+                if self._is_conn_error(exc):
+                    raise
+                first = exc
+            # Row by row: one bad row never blocks the others.
+            ok_any = False
+            errs = 0
+            for r in chunk:
+                try:
+                    _put([r])
+                    ok_any = True
+                except Exception as exc:
+                    if self._is_conn_error(exc):
+                        raise
+                    errs += 1
+                    failed.append((int(r["_rid"]), str(exc).splitlines()[0][:160]))
+                    if not ok_any and errs >= 5:
+                        # Every row fails the same way: systemic, keep all
+                        # unsaved (watermark stays) and show the error.
+                        raise first
+        return failed
+
+    def _retry_stuck(self, pg: Any, table: str) -> None:
+        stuck = self._stuck.get(table)
+        if not stuck:
+            return
+        ids = sorted(stuck)[:_STUCK_RETRY]
+        with self._connect() as conn:
+            ph = ",".join("?" * len(ids))
+            rows = conn.execute(f"SELECT rowid AS _rid, * FROM {table} WHERE rowid IN ({ph})",
+                                tuple(ids)).fetchall()
+        present = {int(r["_rid"]) for r in rows}
+        for rid in ids:
+            if rid not in present:
+                stuck.pop(rid, None)  # deleted locally
+        if not rows:
+            return
+        todo = self._dedupe_new(pg, table, rows)
+        todo_ids = {int(r["_rid"]) for r in todo}
+        for r in rows:
+            if int(r["_rid"]) not in todo_ids:
+                stuck.pop(int(r["_rid"]), None)  # already in Supabase
+        if not todo:
+            return
+        cols = [c for c in rows[0].keys() if c not in ("_rid", "id")]
+        bad = dict(self._insert_new_rows(pg, table, cols, todo))
+        for r in todo:
+            rid = int(r["_rid"])
+            if rid in bad:
+                stuck[rid] = bad[rid]
+            else:
+                stuck.pop(rid, None)
+
+    def _dedupe_new(self, pg: Any, table: str, rows: list[Any]) -> list[Any]:
+        tcol = _TIME_COLS.get(table, "created_at")
+        lo = min(int(r[tcol] or 0) for r in rows)
+        hi = max(int(r[tcol] or 0) for r in rows)
+        kc = ",".join(_NATURAL_KEYS[table]) + (",row_uid" if table in _UID_TABLES else "")
+        remote_keys = {self._nat_key(table, x) for x in pg.execute(
+            f"SELECT {kc} FROM {table} WHERE {tcol} >= ? AND {tcol} <= ?", (lo, hi)).fetchall()}
+        seen: set = set()
+        todo = []
+        for r in rows:
+            k = self._nat_key(table, r)
+            if k in remote_keys or k in seen:
+                continue
+            seen.add(k)
+            todo.append(r)
+        return todo
+
+    def _push_keyed(self, pg: Any, table: str) -> None:
+        """mk_requests: push every new or changed row by its key (a rowid
+        watermark skipped MK rows whose request_id is smaller than an earlier
+        panel's id)."""
+        kc = _KEYED_TABLES[table]
+        sigs = self._keyed_sig.setdefault(table, {})
+        with self._connect() as conn:
+            rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+        changed = [r for r in rows if sigs.get(self._keyed_key(table, r)) != self._keyed_sig_of(r)]
+        if not changed:
+            return
+        cols = list(changed[0].keys())
+        upd = ",".join(f"{c}=EXCLUDED.{c}" for c in cols if c not in kc)
+        suffix = f"ON CONFLICT ({','.join(kc)}) DO UPDATE SET {upd}" if upd else "ON CONFLICT DO NOTHING"
+        for i in range(0, len(changed), _MULTI_ROWS):
+            chunk = changed[i:i + _MULTI_ROWS]
+            vals = [tuple(r[c] for c in cols) for r in chunk]
+            try:
+                self._pg_insert_multi(pg, table, cols, vals, suffix)
+            except Exception as exc:
+                if self._is_conn_error(exc):
+                    raise
+                # No unique key on the remote table: insert only missing keys.
+                ph = ",".join("?" * len(chunk))
+                have = {tuple(str(x[c]) for c in kc) for x in pg.execute(
+                    f"SELECT {','.join(kc)} FROM {table} WHERE {kc[0]} IN ({ph})",
+                    tuple(r[kc[0]] for r in chunk)).fetchall()}
+                miss = [v for r, v in zip(chunk, vals) if self._keyed_key(table, r) not in have]
+                self._pg_insert_multi(pg, table, cols, miss)
+                for r in chunk:
+                    if self._keyed_key(table, r) in have and upd:
+                        pg.execute(f"UPDATE {table} SET " + ",".join(f"{c}=?" for c in cols if c not in kc)
+                                   + " WHERE " + " AND ".join(f"{c}=?" for c in kc),
+                                   tuple(r[c] for c in cols if c not in kc) + tuple(r[c] for c in kc))
+            for r in chunk:
+                sigs[self._keyed_key(table, r)] = self._keyed_sig_of(r)
+
+    def _pull_window(self, pg: Any, t: str, since: int) -> list:
+        tc = _TIME_COLS[t]
+        mid = self._restore_max_id.get(t)
+        if mid is not None and t in _ID_SEQ_TABLES:
+            try:
+                return pg.execute(f"SELECT * FROM {t} WHERE {tc} >= ? OR id > ?", (since, int(mid))).fetchall()
+            except Exception as exc:
+                if self._is_conn_error(exc):
+                    raise
+        return pg.execute(f"SELECT * FROM {t} WHERE {tc} >= ?", (since,)).fetchall()
+
+    def sync_backlog(self) -> dict[str, int]:
+        """Rows that exist only in this container (not yet in Supabase).
+        {} when not using Supabase; {"restore": -1} while restore runs."""
+        if not self._is_pg:
+            return {}
+        if not self._restore_complete or not self._wm_ready:
+            return {"restore": -1}
+        out: dict[str, int] = {}
+        try:
+            with self._connect() as conn:
+                for t in _INCR_TABLES:
+                    if t in _KEYED_TABLES:
+                        sigs = self._keyed_sig.get(t, {})
+                        n = sum(1 for r in conn.execute(f"SELECT * FROM {t}").fetchall()
+                                if sigs.get(self._keyed_key(t, r)) != self._keyed_sig_of(r))
+                    else:
+                        n = int(conn.execute(f"SELECT COUNT(*) FROM {t} WHERE rowid > ?",
+                                             (int(self._wm.get(t, 0)),)).fetchone()[0])
+                        n += len(self._stuck.get(t) or {})
+                    if n:
+                        out[t] = n
+        except Exception:
+            pass
+        with self._dirty_lock:
+            for t in ("users", "settings"):
+                if t in self._dirty_tables and t not in out:
+                    out[t] = 1
+        return out
+
+    def sync_backlog_total(self) -> int:
+        b = self.sync_backlog()
+        if b.get("restore") == -1:
+            return -1
+        return sum(v for v in b.values() if v > 0)
+
+    def sync_status_lines(self) -> list[str]:
+        """Admin-only English lines for Stats / Prime Hosters / Bot Update."""
+        if not self._is_pg:
+            return []
+        import html as _h
+        b = self.sync_backlog()
+        if b.get("restore") == -1:
+            return ["📦 Supabase backlog: ⏳ restoring..."]
+        total = sum(v for v in b.values() if v > 0)
+        if total == 0:
+            lines = ["📦 Supabase backlog: 0 (all saved ✅)"]
+        else:
+            names = {"messages": "OTP codes", "mk_requests": "numbers", "users": "users",
+                     "settings": "settings", "user_logs": "logs", "radar_hits": "radar",
+                     "deliveries": "deliveries", "seen_sms_ids": "sms ids",
+                     "user_number_history": "number history", "number_events": "number events",
+                     "withdraw_requests": "withdraws"}
+            parts = ", ".join(f"{names.get(t, t)} {n}" for t, n in sorted(b.items(), key=lambda x: -x[1])[:5])
+            lines = [f"⚠️ Supabase backlog: {total} rows unsaved ({parts})"]
+        err = self.sync_error or ""
+        if err:
+            lines.append("⚠️ Last sync error: <code>" + _h.escape(err[:150]) + "</code>")
+        return lines
 
     def _take_dirty(self, tables: set[str] | None) -> list[str]:
         with self._dirty_lock:
@@ -532,7 +861,10 @@ class BotDatabase:
     def _ensure_pg_tables(self, pg: Any) -> None:
         if self._pg_ensured:
             return
+        if time.monotonic() < getattr(self, "_ens_next", 0.0):
+            return  # last check failed: retry at most once a minute
         self._pg_ensured = True
+        _ens_ok = True
         pg.execute(
             "CREATE TABLE IF NOT EXISTS enabled_service_ranges "
             "(service_name TEXT NOT NULL, range_code TEXT NOT NULL, "
@@ -580,10 +912,24 @@ class BotDatabase:
                         pg.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} TEXT")
             except Exception as exc:
                 print(f"[sync] column check {table}: {exc}", flush=True)
+                _ens_ok = False
+        # SyncFix: repair id sequences that are behind (else every new code
+        # fails with duplicate key and never reaches Supabase).
+        for table in _ID_SEQ_TABLES:
+            try:
+                self._pg_id_setup(pg, table)
+            except Exception as exc:
+                print(f"[sync] id check {table}: {exc}", flush=True)
+                _ens_ok = False
+        if not _ens_ok:
+            self._pg_ensured = False  # try again (at most once a minute)
+            self._ens_next = time.monotonic() + 60.0
 
     def _push_incremental(self, pg: Any, table: str) -> None:
         """Push only local rows newer than the watermark (rowid). Natural-key
         tables dedupe against remote rows in the batch's time window only."""
+        if table in _NATURAL_KEYS and self._stuck.get(table):
+            self._retry_stuck(pg, table)
         while True:
             wm = int(self._wm.get(table, 0))
             with self._connect() as conn:
@@ -595,35 +941,30 @@ class BotDatabase:
             cols = [c for c in rows[0].keys() if c != "_rid"]
             top = int(rows[-1]["_rid"])
             if table in _NATURAL_KEYS:
-                tcol = _TIME_COLS.get(table, "created_at")
-                lo = min(int(r[tcol] or 0) for r in rows)
-                hi = max(int(r[tcol] or 0) for r in rows)
-                kc = ",".join(_NATURAL_KEYS[table]) + (",row_uid" if table in _UID_TABLES else "")
-                remote_keys = {self._nat_key(table, x) for x in pg.execute(
-                    f"SELECT {kc} FROM {table} WHERE {tcol} >= ? AND {tcol} <= ?", (lo, hi)).fetchall()}
+                # SyncFix: dedupe by natural key, then fast multi-row insert;
+                # a row that fails alone is kept as "stuck" (retried every
+                # cycle, counted in backlog) instead of blocking the table.
+                todo = self._dedupe_new(pg, table, rows)
                 ins_cols = [c for c in cols if c != "id"]
-                ph = ",".join("?" * len(ins_cols))
-                seen: set = set()
-                todo = []
-                for r in rows:
-                    k = self._nat_key(table, r)
-                    if k in remote_keys or k in seen:
-                        continue
-                    seen.add(k)
-                    todo.append(tuple(r[c] for c in ins_cols))
-                if todo:
-                    pg.executemany(f"INSERT INTO {table} ({','.join(ins_cols)}) VALUES ({ph})", todo)
+                bad = self._insert_new_rows(pg, table, ins_cols, todo)
+                if bad:
+                    st = self._stuck.setdefault(table, {})
+                    for rid, err in bad:
+                        st[rid] = err
+                    self.sync_errors[table] = bad[0][1]
+                    self.sync_error = f"{table}: {bad[0][1]}"[:180]
             else:
-                ph = ",".join("?" * len(cols))
-                pg.executemany(
-                    f"INSERT INTO {table} ({','.join(cols)}) VALUES ({ph}) ON CONFLICT DO NOTHING",
-                    [tuple(r[c] for c in cols) for r in rows])
+                self._pg_insert_multi(pg, table, cols, [tuple(r[c] for c in cols) for r in rows],
+                                      "ON CONFLICT DO NOTHING")
             # Advance only after the batch landed in Supabase.
             self._wm[table] = max(int(self._wm.get(table, 0)), top)
             if len(rows) < _PUSH_BATCH:
                 return
 
     def _push_protected_table(self, pg: Any, table: str) -> None:
+        if table in _KEYED_TABLES and self._wm_ready:
+            self._push_keyed(pg, table)
+            return
         if table in _INCR_TABLES and self._wm_ready:
             self._push_incremental(pg, table)
             return
@@ -728,6 +1069,10 @@ class BotDatabase:
                             # khali/partial local Supabase er history
                             # muche dite parbe na, shudhu merge/upsert.
                             self._push_protected_table(pg, table)
+                            if self._stuck.get(table):
+                                failed.append(table)
+                            else:
+                                self.sync_errors.pop(table, None)
                             continue
                         with self._connect() as conn:
                             rows = conn.execute(f"SELECT * FROM {table}").fetchall()
@@ -740,8 +1085,10 @@ class BotDatabase:
                                 [tuple(r[c] for c in cols) for r in rows],
                             )
                     except Exception as exc:
-                        print(f"[sync] {table} failed: {exc}", flush=True)
-                        self.sync_error = f"{table}: {exc}"[:180]
+                        _e = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+                        print(f"[sync] {table} failed: {_e}", flush=True)
+                        self.sync_error = f"{table}: {_e}"[:180]
+                        self.sync_errors[table] = _e[:180]
                         failed.append(table)
         except Exception as exc:
             print(f"[sync] connect failed: {exc}", flush=True)
@@ -756,7 +1103,8 @@ class BotDatabase:
         else:
             self.last_sync_at = int(time.time())
             self.sync_pending = False
-            self.sync_error = ''
+            if not self.sync_errors:
+                self.sync_error = ''
 
     def _sync_loop(self) -> None:
         while True:
@@ -828,7 +1176,7 @@ class BotDatabase:
             print("[sync] final flush skipped: instance was never active", flush=True)
             return False
         ok = True
-        for attempt in range(3):
+        for attempt in range(6):
             left = deadline - time.monotonic()
             if left <= 0.3:
                 ok = False
@@ -874,8 +1222,7 @@ class BotDatabase:
                 pulled: dict[str, list] = {}
                 for t in ("messages", "radar_hits", "user_logs", "deliveries",
                           "seen_sms_ids", "withdraw_requests", "number_events"):
-                    tc = _TIME_COLS[t]
-                    pulled[t] = pg.execute(f"SELECT * FROM {t} WHERE {tc} >= ?", (since,)).fetchall()
+                    pulled[t] = self._pull_window(pg, t, since)
                 for t in ("user_number_history", "mk_requests"):
                     pulled[t] = pg.execute(f"SELECT * FROM {t}").fetchall()
             with self._connect() as conn:
@@ -980,8 +1327,7 @@ class BotDatabase:
                 window: dict[str, list] = {}
                 for t in ("messages", "radar_hits", "user_logs", "deliveries", "seen_sms_ids",
                           "number_events"):
-                    tc = _TIME_COLS[t]
-                    window[t] = pg.execute(f"SELECT * FROM {t} WHERE {tc} >= ?", (since,)).fetchall()
+                    window[t] = self._pull_window(pg, t, since)
                 full_pk = {t: pg.execute(f"SELECT * FROM {t}").fetchall()
                            for t in ("user_number_history", "mk_requests")}
                 withdraws = pg.execute("SELECT * FROM withdraw_requests").fetchall()

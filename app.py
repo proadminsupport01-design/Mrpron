@@ -1719,8 +1719,15 @@ async def lifespan(app: FastAPI):
                 # ExactMatch: the report's numbers go with the clean marker.
                 try:
                     _snap = db.make_report_snapshot(_report) if _report else None
+                    # SyncFix: use the Railway draining window (Prime set 20s):
+                    # ~3s tasks + report data, flush gets the rest (max 14s).
+                    try:
+                        _drain = float(os.getenv("RAILWAY_DEPLOYMENT_DRAINING_SECONDS", "0") or 0)
+                    except ValueError:
+                        _drain = 0.0
+                    _budget = min(14.0, max(8.0, _drain - 6.0))
                     _flushed = await asyncio.wait_for(
-                        asyncio.to_thread(db.final_flush, 8.0, _snap), timeout=10.0)
+                        asyncio.to_thread(db.final_flush, _budget, _snap), timeout=_budget + 1.5)
                     logger.info("[sync] final flush on shutdown: %s", "OK" if _flushed else "INCOMPLETE")
                 except Exception as exc:
                     logger.warning("Final Supabase flush failed: %s", type(exc).__name__)

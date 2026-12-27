@@ -6103,6 +6103,51 @@ class TelegramBotHandler:
         ]
         await self._show(chat_id, text, {"inline_keyboard": kb}, message_id)
 
+    # SyncFix 2026-12-27: admin-only Supabase backlog / error lines and a
+    # guard so an update/redeploy never starts while rows are unsaved.
+    async def _sync_lines(self) -> list[str]:
+        fn = getattr(self.db, "sync_status_lines", None)
+        if fn is None or not getattr(self.db, "_is_pg", False):
+            return []
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(fn), timeout=4.0)
+        except Exception:
+            return []
+
+    async def _sync_guard_ok(self) -> bool:
+        db = self.db
+        if not getattr(db, "_is_pg", False) or not hasattr(db, "sync_backlog_total"):
+            return True
+        try:
+            total = await asyncio.wait_for(asyncio.to_thread(db.sync_backlog_total), timeout=4.0)
+        except Exception:
+            return True
+        if total == 0:
+            return True
+        try:  # try to save now, then check again
+            await asyncio.wait_for(asyncio.to_thread(db._push_to_supabase, None, None, 5.0), timeout=6.0)
+            total = await asyncio.wait_for(asyncio.to_thread(db.sync_backlog_total), timeout=3.0)
+        except Exception:
+            pass
+        return total == 0
+
+    async def _sync_block_screen(self, chat_id, message_id, what: str, retry_cb: str,
+                                 force_cb: str, back_cb: str) -> None:
+        lines = await self._sync_lines()
+        text = (f"⛔ <b>{what} on hold</b>\n━━━━━━━━━━━━━━\n"
+                + "\n".join(lines) + "\n\n"
+                "Some data is still only in this running bot and not saved yet. "
+                f"If the bot restarts now, these rows are lost and totals will not match.\n\n"
+                "Tap 🔄 Save &amp; Check Again. Use ⚠️ Anyway only if it never reaches 0.")
+        await self._show(chat_id, text, {"inline_keyboard": [
+            [{"text": "🔄 Save & Check Again", "callback_data": retry_cb, "style": "success"}],
+            [{"text": f"⚠️ {what} Anyway", "callback_data": force_cb, "style": "danger"}],
+            ([{"text": "❌ Cancel", "callback_data": "botupdate_cancel", "style": "danger"},
+              {"text": "⬅️ Back to Admin", "callback_data": back_cb, "style": "primary"}]
+             if back_cb.startswith("botupdate") else
+             [{"text": "🔙 Back", "callback_data": back_cb, "style": "primary"}]),
+        ]}, message_id)
+
     # 14 Stats detail
     async def _send_stats_detail(self, chat_id, user_id, message_id=None, note=""):
         stats = self.db.get_stats()
@@ -6128,7 +6173,8 @@ class TelegramBotHandler:
                 f"Profit Today: <b>{rep['profit_bdt']:.2f} tk</b>\n"
                 f"Total SMS: <b>{stats['total_messages']}</b>\n"
                 f"{sync_str}\n"
-                f"Updated: {now_bdt.strftime('%I:%M:%S %p BDT')}")
+                + "".join(l + "\n" for l in await self._sync_lines())
+                + f"Updated: {now_bdt.strftime('%I:%M:%S %p BDT')}")
         if note:
             text = note + "\n\n" + text
         kb = [
@@ -8277,6 +8323,7 @@ class TelegramBotHandler:
         lines.append(f"📦 Bot: {self._railway_status_line(deployment)}")
         lines.append(f"⏰ Uptime: {self._railway_uptime_text(deployment)}")
         lines.append(self._railway_metrics_line(metrics))
+        lines.extend(await self._sync_lines())
         lines.append("")
         lines.append("🔔 $0.50 alert + daily report 11:00 PM + error alert: ON.")
         # Pending variable changes: if a newer deployment is already
@@ -13045,10 +13092,18 @@ class TelegramBotHandler:
                 await self.answer_callback(cb_id, f"✅ Repo set: {repo}")
                 await self._send_bot_update_home(chat_id, user_id, message_id, force=True)
                 return
-            if data == "botupdate_confirm":
+            if data in ("botupdate_confirm", "botupdate_force"):
                 pending = self._bot_update_pending.get(user_id)
                 if pending and pending.get("committing"):
                     await self.answer_callback(cb_id, "⏳ Uploading, please wait...")
+                    return
+                if pending and data == "botupdate_confirm" and not await self._sync_guard_ok():
+                    await self.answer_callback(
+                        cb_id, "⛔ Update on hold: some data is not saved to Supabase yet. "
+                               "Tap Save & Check Again.", show_alert=True)
+                    await self._sync_block_screen(chat_id, message_id, "Update",
+                                                  "botupdate_confirm", "botupdate_force",
+                                                  "botupdate_back")
                     return
                 await self.answer_callback(cb_id, "📤 Uploading...")
                 await self._bot_update_confirm(chat_id, user_id, message_id)
@@ -13199,8 +13254,17 @@ class TelegramBotHandler:
                     ]},
                     message_id)
                 return
-            if data in ("railway_restart_yes", "railway_redeploy_yes"):
-                action = "Restart" if data == "railway_restart_yes" else "Redeploy"
+            if data in ("railway_restart_yes", "railway_redeploy_yes",
+                        "railway_restart_force", "railway_redeploy_force"):
+                action = "Restart" if data.startswith("railway_restart") else "Redeploy"
+                if data.endswith("_yes") and not await self._sync_guard_ok():
+                    await self.answer_callback(
+                        cb_id, f"⛔ {action} on hold: some data is not saved to Supabase yet. "
+                               "Tap Save & Check Again.", show_alert=True)
+                    base = "railway_restart" if action == "Restart" else "railway_redeploy"
+                    await self._sync_block_screen(chat_id, message_id, action, base + "_yes",
+                                                  base + "_force", "railway_home")
+                    return
                 self._stop_railway_log(user_id)
                 self._stop_railway_metrics(user_id)
                 deployment = await self._railway_deployment()
@@ -20603,12 +20667,14 @@ class TelegramBotHandler:
             sync_str = "✅ Supabase Saved " + datetime.datetime.fromtimestamp(self.db.last_sync_at, tz=BDT_TZ).strftime("%I:%M:%S %p BDT")
         else:
             sync_str = "✅ Supabase Connected"
+        _sl = "".join(f"• {l}\n" for l in await self._sync_lines())
         await self.send_message(
             chat_id,
             (
                 "📊 <b>Bot Stats</b>\n"
                 f"• Live Uptime: <code>{uptime_str}</code>\n"
                 f"• {sync_str}\n"
+                f"{_sl}"
                 f"• Maintenance: <b>{maint}</b>\n"
                 f"• Total Users: <b>{stats['total_users']}</b>\n"
                 f"• Total Numbers: <b>{stats['total_numbers']}</b>\n"
