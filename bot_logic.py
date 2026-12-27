@@ -3500,6 +3500,9 @@ class TelegramBotHandler:
                     _t, _added_partial, _st = await asyncio.to_thread(
                         lambda: self.db.sync_ivas_stock(
                             _ord, authoritative=False))
+                    # IVASStockCard: new ranges get their card now;
+                    # nothing is removed on a partial fetch.
+                    self._ivas_range_lifecycle_bg(False)
                 except Exception:
                     pass
             self._ivas_last_sync_info = {
@@ -3546,6 +3549,9 @@ class TelegramBotHandler:
         _ord = self._ivas_serial_order(items, _raw_keys)
         total, new_count, stale = await asyncio.to_thread(
             self.db.sync_ivas_stock, _ord)
+        # IVASStockCard 2026-12-28: new range -> admin card; range at 0
+        # -> removed from the bot + Stock Finished alert.
+        self._ivas_range_lifecycle_bg(True, fetched=len(items))
         self._ivas_last_sync_error = ""
         self._ivas_last_sync_at = time.time()
         self._ivas_prev_page_items = 0
@@ -5320,14 +5326,10 @@ class TelegramBotHandler:
                 return False
             empty_alerted.add(key)
             alerted.add(key)  # empty card replaces the low card
-            await self._notify_admins(
-                "🚫 <b>IVAS Stock Sesh</b>\n"
-                "━━━━━━━━━━━━━━\n"
-                f"{flag} Country: <b>{html.escape(country)} ✿</b>\n"
-                "📦 Stock: <b>0</b> — ei range er stock sesh, "
-                "country hide hoye geche.\n"
-                "👉 IVAS e notun number stock add koro.")
-            return True
+            # IVASStockCard 2026-12-28: the stock-finished alert is now
+            # sent per RANGE by _ivas_range_lifecycle (range removed from
+            # the bot), so the country-level empty message is not sent.
+            return False
         if key in alerted:
             return False
         crossing = prev is not None and prev >= 20
@@ -5338,9 +5340,280 @@ class TelegramBotHandler:
             "⚠️ <b>IVAS Low Stock</b>\n"
             "━━━━━━━━━━━━━━\n"
             f"{flag} Country: <b>{html.escape(country)} ✿</b>\n"
-            f"📦 Stock: <b>{avail}</b> (20 er niche)\n"
-            "👉 IVAS e notun number stock add koro.")
+            f"📦 Stock: <b>{avail}</b> (below 20)\n"
+            "👉 Add new stock on IVAS.")
         return True
+
+
+    # ---------------- IVASStockCard 2026-12-28 ----------------
+    # Prime 2026-12-28: (A) a NEW IVAS range sends admins one
+    # "📦 IVAS New Stock Added" card with ➕ Add Service / ❌ Close,
+    # everything edits in place. (B) a range whose stock hits 0 is
+    # removed from the bot completely (range + ON/OFF + unused stock),
+    # user numbers/codes/balances/history kept; restock = new range OFF.
+    _IVNEW_KNOWN_KEY = "ivas_known_ranges"
+
+    @staticmethod
+    def _ivnew_hash(value: str) -> str:
+        import hashlib
+        return hashlib.sha1(str(value or "").encode("utf-8")).hexdigest()[:10]
+
+    def _ivnew_known(self):
+        raw = self.db.get_setting(self._IVNEW_KNOWN_KEY, "\x00missing")
+        if raw == "\x00missing" or raw is None:
+            return None
+        try:
+            data = json.loads(raw or "[]")
+        except (ValueError, TypeError):
+            return None
+        return {str(x) for x in data} if isinstance(data, list) else None
+
+    def _ivnew_save_known(self, names) -> None:
+        self.db.set_setting(self._IVNEW_KNOWN_KEY,
+                            json.dumps(sorted({str(x) for x in names})))
+
+    def _ivnew_live_stock(self) -> dict:
+        out = {}
+        for r in self.db.list_all_ranges_stock():
+            name = str(r.get("range_name") or "").strip()
+            if not name or name.lower() == "unknown":
+                continue
+            av = int(r.get("avail") or 0)
+            if av > 0:
+                out[name] = av
+        return out
+
+    def _ivnew_flag(self, range_name: str) -> str:
+        try:
+            with self.db._connect() as conn:
+                row = conn.execute(
+                    "SELECT number FROM numbers WHERE range_name = ? LIMIT 1",
+                    (range_name,)).fetchone()
+            if row:
+                return flag_for_number(str(row["number"] or "")) or "🌍"
+        except Exception:
+            pass
+        return "🌍"
+
+    def _ivnew_find_range(self, rid: str):
+        for name in list(self._ivnew_live_stock().keys()) + sorted(self._ivnew_known() or []):
+            if self._ivnew_hash(name) == rid:
+                return name
+        return None
+
+    def _ivnew_find_service(self, sid: str):
+        for svc in self._all_services():
+            if self._ivnew_hash(svc) == sid:
+                return svc
+        return None
+
+    def _ivnew_on_services(self, range_name: str) -> list:
+        code = f"IV:{range_name}"
+        return [svc for svc in self._all_services()
+                if self._range_visible(code, svc)]
+
+    def _ivnew_card(self, range_name: str, view: str = "card"):
+        """Text + inline keyboard for one IVAS New Stock card view."""
+        rid = self._ivnew_hash(range_name)
+        avail = self._ivnew_live_stock().get(range_name, 0)
+        country = self._ivas_country_name(range_name)
+        flag = self._ivnew_flag(range_name)
+        rng = html.escape(range_name)
+        close = {"text": "❌ Close", "callback_data": "ivnew:close",
+                 "style": "danger"}
+        if avail <= 0:
+            text = ("📦 <b>IVAS Stock</b>\n━━━━━━━━━━━━━━\n"
+                    f"🔢 Range: <b>{rng}</b>\n"
+                    "📦 Stock: <b>0</b> — this range is no longer in stock.")
+            return text, {"inline_keyboard": [[close]]}
+        on = self._ivnew_on_services(range_name)
+        if view == "svc":
+            text = ("➕ <b>Add Service</b>\n━━━━━━━━━━━━━━\n"
+                    f"🔢 Range: <b>{rng}</b> ({avail})\n"
+                    "Choose which service to turn ON:")
+            kb, row = [], []
+            for svc in self._all_services():
+                is_on = svc in on
+                row.append({"text": (f"🟢 {svc}" if is_on else svc),
+                            "callback_data": f"ivnew:s:{rid}:{self._ivnew_hash(svc)}",
+                            "style": "success" if is_on else "primary"})
+                if len(row) == 2:
+                    kb.append(row); row = []
+            if row:
+                kb.append(row)
+            kb.append([{"text": "🔙 Back", "callback_data": f"ivnew:c:{rid}",
+                        "style": "primary"}, close])
+            return text, {"inline_keyboard": kb}
+        if view == "on" and on:
+            lines = []
+            for svc in on:
+                line = f"🟢 {html.escape(svc)}: <b>ON</b>"
+                if not self._service_visible(svc):
+                    line += " (⚠️ service itself is OFF in Hide/Show)"
+                lines.append(line)
+            text = ("✅ <b>Range ON</b>\n━━━━━━━━━━━━━━\n"
+                    f"🔢 Range: <b>{rng}</b> ({avail})\n" + "\n".join(lines))
+            kb = [[{"text": "➕ Add Another Service",
+                    "callback_data": f"ivnew:a:{rid}", "style": "success"},
+                   close]]
+            return text, {"inline_keyboard": kb}
+        status = ("⚪ Status: <b>OFF</b> (users can't see it yet)" if not on else
+                  "🟢 Status: <b>ON</b> for " + html.escape(", ".join(on)))
+        text = ("📦 <b>IVAS New Stock Added</b>\n━━━━━━━━━━━━━━\n"
+                f"{flag} Country: <b>{html.escape(country)} ✿</b>\n"
+                f"🔢 Range: <b>{rng}</b>\n"
+                f"📦 Stock: <b>{avail}</b>\n" + status)
+        kb = [[{"text": "➕ Add Service", "callback_data": f"ivnew:a:{rid}",
+                "style": "success"}, close]]
+        return text, {"inline_keyboard": kb}
+
+    def _ivnew_finished_text(self, range_name: str, flag: str = "🌍") -> str:
+        return ("🚫 <b>IVAS Stock Finished</b>\n━━━━━━━━━━━━━━\n"
+                f"{flag} Country: <b>{html.escape(self._ivas_country_name(range_name))} ✿</b>\n"
+                f"🔢 Range: <b>{html.escape(range_name)}</b>\n"
+                "📦 Stock: <b>0</b> — range removed from the bot.\n"
+                "👉 Add new stock on IVAS.")
+
+    async def _ivas_range_lifecycle(self, allow_remove: bool = True,
+                                    fetched: int | None = None) -> dict:
+        """Compare live IVAS ranges (available > 0) with the saved known
+        list. New -> one New Stock card. Gone (allow_remove) -> range
+        removed from the bot + one Stock Finished alert. First run after
+        this update only records the current ranges (no card spam)."""
+        lock = getattr(self, "_ivnew_lock", None)
+        if lock is None:
+            lock = self._ivnew_lock = asyncio.Lock()
+        result = {"new": [], "removed": [], "seeded": False}
+        async with lock:
+            live = self._ivnew_live_stock()
+            known = self._ivnew_known()
+            if known is None:
+                self._ivnew_save_known(live.keys())
+                result["seeded"] = True
+                return result
+            new = [r for r in sorted(live) if r not in known]
+            gone = [r for r in sorted(known) if r not in live] if allow_remove else []
+            # Safety: an authoritative fetch that came back completely
+            # empty must be seen twice in a row before every range is
+            # deleted (one empty API answer must not wipe Prime's ON/OFF).
+            if gone and fetched == 0 and not live:
+                if not getattr(self, "_ivnew_empty_once", False):
+                    self._ivnew_empty_once = True
+                    gone = []
+                else:
+                    self._ivnew_empty_once = False
+            elif fetched:
+                self._ivnew_empty_once = False
+            removed_ok = []
+            for rng in gone:
+                flag = self._ivnew_flag(rng)
+                try:
+                    res = await asyncio.to_thread(self.db.ivas_remove_range, rng)
+                except Exception:
+                    logger.exception("ivas range remove failed %s", rng)
+                    continue
+                if res.get("aborted"):
+                    continue
+                try:
+                    cur = self._ivas_explicit_off()
+                    keep = {k for k in cur if not k.endswith(f"|IV:{rng}")}
+                    if keep != cur:
+                        self.db.set_setting("ivas_range_explicit_off",
+                                            json.dumps(sorted(keep)))
+                except Exception:
+                    pass
+                removed_ok.append(rng)
+                logger.info("ivas range removed %s (%s)", rng, res)
+                try:
+                    await self._notify_admins(
+                        self._ivnew_finished_text(rng, flag),
+                        reply_markup={"inline_keyboard": [[{
+                            "text": "❌ Close", "callback_data": "ivnew:close",
+                            "style": "danger"}]]})
+                except Exception:
+                    logger.exception("ivas finished alert failed")
+            # Known = live + any finished range not removed yet (empty-
+            # fetch guard / partial fetch), so it is retried next time.
+            new_known = set(live) | ((set(known) - set(live)) - set(removed_ok))
+            if new_known != set(known):
+                self._ivnew_save_known(new_known)
+            for rng in new:
+                try:
+                    text, kb = self._ivnew_card(rng, "card")
+                    await self._notify_admins(text, reply_markup=kb)
+                except Exception:
+                    logger.exception("ivas new stock card failed")
+            result["new"] = new
+            result["removed"] = removed_ok
+        return result
+
+    def _ivas_range_lifecycle_bg(self, allow_remove: bool = True,
+                                 fetched: int | None = None) -> None:
+        async def _run():
+            try:
+                await self._ivas_range_lifecycle(allow_remove, fetched)
+            except Exception:
+                logger.exception("ivas range lifecycle failed")
+        try:
+            asyncio.get_running_loop().create_task(_run())
+        except RuntimeError:
+            pass
+
+    async def _ivnew_callback(self, chat_id, user_id, message_id, cb_id, data) -> None:
+        if not self._is_admin(user_id) or int(chat_id or 0) <= 0:
+            await self.answer_callback(cb_id, "⚠️ Admin only.", show_alert=True)
+            return
+        parts = data.split(":")
+        op = parts[1] if len(parts) > 1 else ""
+        if op == "close":
+            await self.answer_callback(cb_id)
+            res = await self.tg_call("deleteMessage", {
+                "chat_id": chat_id, "message_id": int(message_id or 0)})
+            if not (res or {}).get("ok"):
+                await self.edit_message_text(chat_id, int(message_id or 0),
+                                             "❌ Closed.", reply_markup={"inline_keyboard": []})
+            return
+        rid = parts[2] if len(parts) > 2 else ""
+        rng = self._ivnew_find_range(rid)
+        if not rng:
+            await self.answer_callback(cb_id, "⚠️ This range is no longer in stock.",
+                                       show_alert=True)
+            await self._show(chat_id, "📦 <b>IVAS Stock</b>\n━━━━━━━━━━━━━━\n"
+                             "This range is no longer in stock.",
+                             {"inline_keyboard": [[{"text": "❌ Close",
+                                                    "callback_data": "ivnew:close",
+                                                    "style": "danger"}]]}, message_id)
+            return
+        if op == "c":
+            await self.answer_callback(cb_id)
+            text, kb = self._ivnew_card(rng, "card")
+        elif op == "a":
+            await self.answer_callback(cb_id)
+            text, kb = self._ivnew_card(rng, "svc")
+        elif op == "s":
+            svc = self._ivnew_find_service(parts[3] if len(parts) > 3 else "")
+            if not svc:
+                await self.answer_callback(cb_id, "⚠️ Service list changed, try again.",
+                                           show_alert=True)
+                text, kb = self._ivnew_card(rng, "svc")
+            elif self._ivnew_live_stock().get(rng, 0) <= 0:
+                await self.answer_callback(cb_id, "⚠️ This range is no longer in stock.",
+                                           show_alert=True)
+                text, kb = self._ivnew_card(rng, "card")
+            else:
+                code = f"IV:{rng}"
+                # Same path as Hide/Show IVAS exact-range toggle.
+                now_on = not self._range_visible(code, svc)
+                self.db.set_ranges_enabled([code], now_on, svc)
+                self._set_ivas_explicit_off(svc, [code], not now_on)
+                await self.answer_callback(cb_id, f"✅ {svc} ON" if now_on else f"🚫 {svc} OFF")
+                text, kb = self._ivnew_card(rng, "on" if now_on else "svc")
+                if not now_on and self._ivnew_on_services(rng):
+                    text, kb = self._ivnew_card(rng, "svc")
+        else:
+            await self.answer_callback(cb_id)
+            text, kb = self._ivnew_card(rng, "card")
+        await self._show(chat_id, text, kb, message_id)
 
     def _ivas_stock_groups(self, include_empty=False):
         # Eki country-r sob range ek group e (Prime 2026-12-24):
@@ -13004,9 +13277,13 @@ class TelegramBotHandler:
                      "api_providers_back", "api_back_admin", "wm_", "wd_",
                      "hide_", "switch", "lucky_", "delrange", "railway_", "botupdate_",
                      "apictl_", "notice_", "adminsaj_", "rate_", "stats_",
-                     "ticket_", "ulist_", "banned_", "pwithdraw_", "hot_", "ivasbal_", "panelbal", "ivas_block", "ivas_cache_clear", "ivas_group_test", "ivas_stock", "nh:")
+                     "ticket_", "ulist_", "banned_", "pwithdraw_", "hot_", "ivasbal_", "panelbal", "ivas_block", "ivas_cache_clear", "ivas_group_test", "ivas_stock", "nh:", "ivnew:")
         if data.startswith(_ADMIN_CB) and not self._is_admin(user_id):
             await self.answer_callback(cb_id, "⚠️ Admin only.", show_alert=True)
+            return
+
+        if data.startswith("ivnew:"):
+            await self._ivnew_callback(chat_id, user_id, message_id, cb_id, data)
             return
 
         if data.startswith("svc:"):
@@ -18075,6 +18352,8 @@ class TelegramBotHandler:
         # alert. include_empty so the zero group is still seen after
         # the final claim decrements available to 0.
         logger.info("ivas assign ok range=%s", assigned.get("range_name"))
+        # IVASStockCard: last number taken -> range finished/removed.
+        self._ivas_range_lifecycle_bg(True)
         try:
             _groups = {g["country"].lower(): g
                        for g in self._ivas_stock_groups(include_empty=True)}

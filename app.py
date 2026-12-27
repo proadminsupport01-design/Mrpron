@@ -2352,10 +2352,20 @@ async def ivas_webhook(request: Request) -> dict[str, Any]:
         rng = str(data.get("range_name") or "Unknown").strip()
         if num:
             await asyncio.to_thread(db.bulk_upsert_numbers, [(num, rng)])
+            # IVASStockCard 2026-12-28: new range -> admin card.
+            try:
+                bot._ivas_range_lifecycle_bg(False)
+            except Exception:
+                pass
     elif event == "number.removed":
         num = str(data.get("number") or "").strip().lstrip("+")
         if num:
             await asyncio.to_thread(db.remove_number, num)
+            # Returned on IVAS -> range at 0 is removed from the bot.
+            try:
+                bot._ivas_range_lifecycle_bg(True)
+            except Exception:
+                pass
     elif event in ("message.received", "sms.received", "message", ""):
         _payload = data if isinstance(data, dict) and data else body
         if isinstance(_payload, dict) and (_payload.get("number")

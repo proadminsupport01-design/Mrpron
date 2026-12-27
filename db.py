@@ -3456,6 +3456,42 @@ class BotDatabase:
             )
             return cur.rowcount
 
+    def ivas_remove_range(self, range_name: str) -> dict[str, int]:
+        """IVASStockCard 2026-12-28 (Prime: khali range hide na, bot theke
+        puropuri remove). Only when the range has 0 available: deletes the
+        range's unused stock rows (available/removed) and every ON/OFF row
+        keyed to IV:<range> (all services + hidden). Numbers users took
+        (assigned/watching/used), admin-blocked numbers, messages, balances,
+        earnings, number_events and withdraws are never touched. Deletes reach
+        Supabase through the diff sync (removed rows deleted there too)."""
+        rng = str(range_name or "").strip()
+        out = {"numbers": 0, "settings": 0, "aborted": 0}
+        if not rng or rng.lower() == "unknown":
+            out["aborted"] = 1
+            return out
+        code = f"IV:{rng}"
+        with self._connect() as conn:
+            avail = conn.execute(
+                "SELECT COUNT(*) FROM numbers WHERE range_name = ? AND status = 'available'",
+                (rng,)).fetchone()[0]
+            if int(avail or 0) > 0:
+                out["aborted"] = 1
+                return out
+            cur = conn.execute(
+                "DELETE FROM numbers WHERE range_name = ? AND status IN ('available', 'removed')",
+                (rng,))
+            out["numbers"] = int(cur.rowcount or 0)
+            n = 0
+            for t, w in (("enabled_service_ranges", "range_code = ?"),
+                         ("enabled_ranges", "range_code = ?"),
+                         ("hidden_ranges", "range_code = ?")):
+                c2 = conn.execute(f"DELETE FROM {t} WHERE {w}", (code,))
+                n += int(c2.rowcount or 0)
+            out["settings"] = n
+        self._hidden_ranges_cache = None
+        self._enabled_ranges_cache = None
+        return out
+
     def remove_number(self, number: str) -> None:
         clean_num = number.strip().lstrip("+")
         with self._connect() as conn:
