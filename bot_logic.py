@@ -3280,9 +3280,10 @@ class TelegramBotHandler:
         (left the account) out, assigned/used untouched."""
         if not self.ivas.is_configured:
             return 0, "IVAS_API_KEY not set"
-        items: list[tuple[str, str]] = []
+        items: list[tuple] = []
         _seen_nums = set()
         _raw_rows = 0
+        _raw_keys: list[str] = []
         self._ivas_sync_progress = {"page": 0, "fetched": 0, "error": ""}
         self._ivas_prev_page_items = 0
         try:
@@ -3413,9 +3414,23 @@ class TelegramBotHandler:
                             used_flag = True
                     if len(num) >= 7:
                         _raw_rows += 1
+                        # SerialFix 2026-12-27: remember the raw field
+                        # NAMES (keys only) and any order-like field the
+                        # panel itself sends, so Serial Check can prove
+                        # API order vs website order.
+                        if len(_raw_keys) < 60:
+                            for _rk in r.keys():
+                                if isinstance(_rk, str) and _rk not in _raw_keys:
+                                    _raw_keys.append(_rk)
+                        _ok = {}
+                        for _okk in self._IVAS_ORDER_KEYS:
+                            if _okk in r and r.get(_okk) not in (None, "", [], {}):
+                                _ov = r.get(_okk)
+                                if isinstance(_ov, (str, int, float)):
+                                    _ok[_okk] = _ov
                         if num not in _seen_nums:
                             _seen_nums.add(num)
-                            items.append((num, rng or "Unknown", used_flag))
+                            items.append((num, rng or "Unknown", used_flag, _ok))
                 self._ivas_sync_progress["fetched"] = len(items)
                 pag = res.get("pagination") or res.get("meta") or {}
                 if not isinstance(pag, dict):
@@ -3473,9 +3488,10 @@ class TelegramBotHandler:
                 # Partial fetch: notun range/number bot e ashuk ekhoni,
                 # purono removal shudhu full fetch holei hobe.
                 try:
+                    _ord = self._ivas_serial_order(items, _raw_keys)
                     _t, _added_partial, _st = await asyncio.to_thread(
                         lambda: self.db.sync_ivas_stock(
-                            items, authoritative=False))
+                            _ord, authoritative=False))
                 except Exception:
                     pass
             self._ivas_last_sync_info = {
@@ -3519,8 +3535,9 @@ class TelegramBotHandler:
             cleared = await asyncio.to_thread(
                 self.db.clear_ivas_available_cache)
             self.db.set_setting("ivas_cache_clear_v1", "1")
+        _ord = self._ivas_serial_order(items, _raw_keys)
         total, new_count, stale = await asyncio.to_thread(
-            self.db.sync_ivas_stock, items)
+            self.db.sync_ivas_stock, _ord)
         self._ivas_last_sync_error = ""
         self._ivas_last_sync_at = time.time()
         self._ivas_prev_page_items = 0
@@ -5233,7 +5250,9 @@ class TelegramBotHandler:
             kb.append([{"text": "📢 Test OTP Group",
                         "callback_data": "ivas_group_test", "style": "primary"}])
             kb.append([{"text": "📦 IVAS Stock List",
-                        "callback_data": "ivas_stock_list", "style": "success"}])
+                        "callback_data": "ivas_stock_list", "style": "success"},
+                       {"text": "🔢 Serial Check",
+                        "callback_data": "ivas_stock_serial", "style": "primary"}])
             kb.append([{"text": f"🚫 Used Numbers ({_blk})",
                         "callback_data": "ivas_blocked_page", "style": "danger"},
                        {"text": "🔄 Clear Cache & Resync",
@@ -5348,15 +5367,19 @@ class TelegramBotHandler:
                 "available": [], "assigned": [], "used": [], "blocked": []})
             if st in rg:
                 rg[st].append(str(r.get("number") or ""))
+        def _uniq(_seq):
+            # SerialFix: keep serial (hand-out) order, drop duplicates.
+            _s = set()
+            return [x for x in _seq if not (x in _s or _s.add(x))]
         for g in groups.values():
             for k in ("available", "assigned", "used", "blocked"):
-                g[k] = sorted(set(g[k]))
+                g[k] = _uniq(g[k]) if k == "available" else sorted(set(g[k]))
             g["ranges"] = sorted(
                 (x for x in g["ranges"].values() if x["available"]),
                 key=lambda x: (-len(set(x["available"])), x["range"]))
             for rg in g["ranges"]:
                 for k in ("available", "assigned", "used", "blocked"):
-                    rg[k] = sorted(set(rg[k]))
+                    rg[k] = _uniq(rg[k]) if k == "available" else sorted(set(rg[k]))
         # Returned / zero-stock country auto-remove (Prime
         # 2026-12-24): only countries with available stock list;
         # used/blocked/assigned history stays in DB, country
@@ -5364,6 +5387,192 @@ class TelegramBotHandler:
         return sorted((g for g in groups.values()
                        if g["available"] or include_empty),
                       key=lambda g: (-len(g["available"]), g["country"]))
+
+    # ---------------- SerialFix 2026-12-27 ----------------
+    # Order-like fields we look for in each raw IVAS /numbers row. Only
+    # fields the panel actually sends are used; nothing is assumed.
+    _IVAS_ORDER_KEYS = ("id", "number_id", "serial", "sl", "position", "pos",
+                        "sort", "sort_order", "order", "sequence", "seq",
+                        "index", "created_at", "assigned_at", "allocated_at",
+                        "added_at", "purchased_at", "taken_at", "date",
+                        "updated_at")
+
+    def _ivas_serial_mode(self) -> str:
+        m = str(self.db.get_setting("ivas_serial_mode", "api") or "api").strip()
+        if m in ("api", "api_rev"):
+            return m
+        if re.fullmatch(r"key:[A-Za-z0-9_]{1,30}:(asc|desc)", m):
+            return m
+        return "api"
+
+    def _ivas_serial_mode_label(self, mode=None) -> str:
+        mode = mode or self._ivas_serial_mode()
+        if mode == "api":
+            return "IVAS API list order"
+        if mode == "api_rev":
+            return "IVAS API list order — reversed"
+        _p = mode.split(":")
+        return (f"by IVAS field '{_p[1]}' "
+                f"{'small → big' if _p[2] == 'asc' else 'big → small'}")
+
+    def _ivas_serial_info_get(self) -> dict:
+        info = getattr(self, "_ivas_serial_info", None)
+        if info:
+            return info
+        try:
+            info = json.loads(self.db.get_setting("ivas_serial_info", "") or "{}")
+        except Exception:
+            info = {}
+        self._ivas_serial_info = info if isinstance(info, dict) else {}
+        return self._ivas_serial_info
+
+    def _ivas_serial_order(self, items, raw_keys=None):
+        """Record what IVAS sent (per-range first 10 in raw API order,
+        raw field NAMES, order-like fields found) for 🔢 Serial Check,
+        then return 3-tuples in the admin-chosen serial order. Position
+        1 = first in the returned list (db.sync_ivas_stock)."""
+        items = [it for it in (items or []) if it]
+        try:
+            sample: dict = {}
+            found: list = []
+            for it in items:
+                rg = str(it[1] if len(it) > 1 else "Unknown")
+                lst = sample.setdefault(rg, [])
+                if len(lst) < 10:
+                    lst.append(str(it[0]))
+                od = it[3] if len(it) > 3 and isinstance(it[3], dict) else {}
+                for k in od:
+                    if k not in found:
+                        found.append(k)
+            found = [k for k in self._IVAS_ORDER_KEYS if k in found]
+            info = {"at": time.time(), "sample": sample,
+                    "keys": [str(k)[:30] for k in (raw_keys or [])][:40],
+                    "order_keys": found, "total": len(items)}
+            old = self._ivas_serial_info_get()
+            self._ivas_serial_info = info
+            if (old.get("sample") != sample or old.get("keys") != info["keys"]
+                    or old.get("order_keys") != found):
+                self.db.set_setting("ivas_serial_info", json.dumps(info))
+        except Exception:
+            logger.exception("ivas serial info capture failed")
+        mode = self._ivas_serial_mode()
+        if mode == "api_rev":
+            items = items[::-1]
+        elif mode.startswith("key:"):
+            _p = mode.split(":")
+            key, desc = _p[1], _p[2] == "desc"
+
+            def _od(it):
+                return it[3] if len(it) > 3 and isinstance(it[3], dict) else {}
+            have = [it for it in items if _od(it).get(key) not in (None, "")]
+            miss = [it for it in items if _od(it).get(key) in (None, "")]
+            nums = []
+            strs = []
+            for it in have:
+                v = _od(it)[key]
+                try:
+                    nums.append((float(v), it))
+                except (TypeError, ValueError):
+                    strs.append((str(v), it))
+            nums.sort(key=lambda x: x[0], reverse=desc)
+            strs.sort(key=lambda x: x[0], reverse=desc)
+            # Field missing on some rows: they keep API order at the end.
+            items = [x[1] for x in nums] + [x[1] for x in strs] + miss
+        return [(it[0], it[1] if len(it) > 1 else "Unknown",
+                 bool(it[2]) if len(it) > 2 else False) for it in items]
+
+    def _ivas_on_ranges_any(self) -> set:
+        """IVAS pool ranges ON for at least one service (Hide/Show)."""
+        out = set()
+        try:
+            svcs = list(self.db.get_enabled_services() or [])
+        except Exception:
+            svcs = []
+        for r in self.db.list_all_ranges_stock():
+            rn = str(r.get("range_name") or "")
+            if not rn or int(r.get("avail") or 0) <= 0:
+                continue
+            for sv in svcs:
+                try:
+                    if self._ivas_pool_range_on(rn, sv):
+                        out.add(rn)
+                        break
+                except Exception:
+                    continue
+        return out
+
+    async def _send_ivas_serial_check(self, chat_id, user_id, message_id=None,
+                                      note=""):
+        self._user_state.pop(user_id, None)
+        info = self._ivas_serial_info_get()
+        mode = self._ivas_serial_mode()
+        on = self._ivas_on_ranges_any()
+        _avail, _withpos = self.db.ivas_pos_stats()
+        _bd = datetime.timezone(datetime.timedelta(hours=6))
+        _at = float(info.get("at") or 0)
+        _at_txt = (datetime.datetime.fromtimestamp(_at, _bd).strftime("%I:%M:%S %p")
+                   if _at else "not yet")
+        lines = ["🔢 <b>IVAS Serial Check</b>", "━━━━━━━━━━━━━━",
+                 f"Serial order now: <b>{html.escape(self._ivas_serial_mode_label(mode))}</b>",
+                 f"Last IVAS list read: {_at_txt} · {int(info.get('total') or 0)} numbers",
+                 f"Available with serial no.: {_withpos}/{_avail}"]
+        keys = info.get("keys") or []
+        lines.append("IVAS row fields (names only): "
+                     + (html.escape(", ".join(keys)) if keys else "—"))
+        oks = info.get("order_keys") or []
+        lines.append("Order-type fields from IVAS: "
+                     + (html.escape(", ".join(oks)) if oks else
+                        "<b>none</b> (IVAS sends no id/time to sort by)"))
+        sample = info.get("sample") or {}
+        shown = 0
+        for rng in sorted(sample, key=lambda x: (x not in on, x)):
+            if on and rng not in on:
+                continue
+            if shown >= 4:
+                break
+            shown += 1
+            lines.append("")
+            lines.append(f"📥 <b>{html.escape(rng)}</b> — IVAS API first 10:")
+            lines += [f"{i}. <code>{html.escape(n)}</code>"
+                      for i, n in enumerate(sample[rng][:10], 1)]
+            nxt = self.db.ivas_next_serial([rng], 10)
+            lines.append(f"🤖 Bot will give next ({html.escape(rng)}) "
+                         f"— to a user who never had these:")
+            lines += [f"{i}. <code>{html.escape(str(r['number']))}</code>"
+                      for i, r in enumerate(nxt, 1)] or ["—"]
+        if not shown:
+            lines += ["", "No IVAS list read yet — tap 🔄 Read IVAS Now."]
+        lines += ["", "Compare with the first 10 on the IVAS website My Numbers. "
+                  "If they differ, change the order below, then check again.",
+                  "ℹ️ A user never gets the same number twice, so numbers you "
+                  "already took are skipped for you (other users still get them)."]
+        kb = [[{"text": "🔄 Read IVAS Now", "callback_data": "ivas_stock_serfetch",
+                "style": "primary"}]]
+        _modes = [("api", "📋 API order"), ("api_rev", "🔃 API reversed")]
+        for k in oks[:3]:
+            _modes.append((f"key:{k}:asc", f"🔢 {k} ↑"))
+            _modes.append((f"key:{k}:desc", f"🔢 {k} ↓"))
+        row = []
+        for i, (m, lbl) in enumerate(_modes):
+            row.append({"text": ("✅ " if m == mode else "") + lbl,
+                        "callback_data": f"ivas_stock_sermode:{i}",
+                        "style": "success" if m == mode else "primary"})
+            if len(row) == 2:
+                kb.append(row)
+                row = []
+        if row:
+            kb.append(row)
+        kb.append([{"text": "🔙 Back", "callback_data": "apictl_detail:ivas",
+                    "style": "primary"},
+                   {"text": "🏠 Main Menu", "callback_data": "back_to_menu",
+                    "style": "danger"}])
+        self._ivas_serial_modes_shown = [m for m, _ in _modes]
+        text = "\n".join(lines)
+        if note:
+            text = note + "\n\n" + text
+        if len(text) > 3900:
+            text = text[:3890] + "…"
+        await self._show(chat_id, text, {"inline_keyboard": kb}, message_id)
 
     @staticmethod
     def _ivas_country_slug(country) -> str:
@@ -13860,6 +14069,40 @@ class TelegramBotHandler:
                             show_alert=True)
                 await self._send_apictl_detail(chat_id, user_id, "ivas",
                                                message_id=message_id)
+            elif data == "ivas_stock_serial":
+                await self.answer_callback(cb_id)
+                await self._send_ivas_serial_check(chat_id, user_id,
+                                                   message_id=message_id)
+            elif data == "ivas_stock_serfetch" or data.startswith("ivas_stock_sermode:"):
+                _note = "🔄 <b>Reading IVAS list…</b> this page updates by itself when done."
+                if data.startswith("ivas_stock_sermode:"):
+                    _idx = data.split(":", 1)[1]
+                    _shown = getattr(self, "_ivas_serial_modes_shown", None) or ["api", "api_rev"]
+                    if not _idx.isdigit() or int(_idx) >= len(_shown):
+                        await self.answer_callback(cb_id, "🔄 Page refreshed")
+                        await self._send_ivas_serial_check(chat_id, user_id,
+                                                           message_id=message_id)
+                        return
+                    _m = _shown[int(_idx)]
+                    self.db.set_setting("ivas_serial_mode", _m)
+                    await self.answer_callback(
+                        cb_id, "✅ Serial order: " + self._ivas_serial_mode_label(_m),
+                        show_alert=True)
+                    _note = ("✅ <b>Order set:</b> " + html.escape(self._ivas_serial_mode_label(_m))
+                             + "\n🔄 Reading IVAS list again to apply the new serial…")
+                else:
+                    await self.answer_callback(cb_id, "🔄 Reading IVAS list...")
+                await self._send_ivas_serial_check(chat_id, user_id,
+                                                   message_id=message_id, note=_note)
+
+                async def _ser_done(_result):
+                    _err = getattr(self, "_ivas_last_sync_error", "")
+                    await self._send_ivas_serial_check(
+                        chat_id, user_id, message_id=message_id,
+                        note=("⚠️ <b>IVAS read failed:</b> " + html.escape(_err)
+                              if _err else "✅ <b>IVAS list read done.</b>"))
+                self._ivas_sync_background(clear_cache=False, priority=True,
+                                           on_done=_ser_done)
             elif data in ("ivas_stock_list", "ivas_stock_resync") or \
                     data.startswith(("ivas_stock:", "ivas_stockc:")):
                 if data == "ivas_stock_resync":

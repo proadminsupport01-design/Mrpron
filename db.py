@@ -2622,12 +2622,42 @@ class BotDatabase:
         return [dict(r) for r in rows]
 
     def ivas_stock_rows(self):
-        """All IVAS pool rows (admin stock list)."""
+        """All IVAS pool rows (admin stock list), in serial (hand-out)
+        order so the admin list reads like the order users get them."""
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT number, range_name, status FROM numbers "
-                "WHERE status != 'removed' ORDER BY range_name, number").fetchall()
+                "WHERE status != 'removed' "
+                "ORDER BY COALESCE(ivas_pos, 2000000000), added_at, number"
+            ).fetchall()
         return [dict(r) for r in rows]
+
+    def ivas_next_serial(self, range_names=None, limit=10):
+        """SerialFix 2026-12-27: the next numbers the bot will hand out,
+        same ORDER BY and filters as assign_numbers_to_user (minus the
+        per-user history skip). Read-only, nothing is claimed."""
+        names = [str(n).lower() for n in (range_names or []) if str(n).strip()]
+        sql = ("SELECT number, range_name, ivas_pos FROM numbers "
+               "WHERE status = 'available' AND COALESCE(has_received_sms,0) = 0 ")
+        params: list = []
+        if names:
+            sql += "AND LOWER(range_name) IN (" + ",".join("?" for _ in names) + ") "
+            params += names
+        sql += ("ORDER BY COALESCE(ivas_pos, 2000000000), added_at, number "
+                "LIMIT ?")
+        params.append(int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def ivas_pos_stats(self):
+        """(available, available_with_serial) for Serial Check."""
+        with self._connect() as conn:
+            r = conn.execute(
+                "SELECT COUNT(*) AS a, SUM(CASE WHEN ivas_pos IS NOT NULL "
+                "THEN 1 ELSE 0 END) AS p FROM numbers "
+                "WHERE status = 'available'").fetchone()
+        return int(r["a"] or 0), int(r["p"] or 0)
 
     def delete_range(self, range_name: str) -> int:
         with self._connect() as conn:
