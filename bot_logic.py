@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 import httpx
 
-from db import BotDatabase
+from db import NH_VIA, BotDatabase
 from formatter import boxed_number_block, public_safe_markup, public_safe_text, strip_range_prefix
 from mk_catalog import (
     COUNTRY_META,
@@ -1182,6 +1182,7 @@ def admin_panel_keyboard(
         {"text": "📤 Bot Update", "style": "success"},
         {"text": "👑 Prime Hosters", "style": "primary"},
         {"text": "Restart Bot", "style": "danger"},
+        {"text": "🔍 Number History", "style": "primary"},
     ]
     if order:
         by_text = {b["text"]: b for b in buttons}
@@ -10268,6 +10269,7 @@ class TelegramBotHandler:
                 "awaiting_bot_notice",
                 "awaiting_user_balance",
                 "awaiting_user_lookup",
+                "awaiting_number_history",
                 "awaiting_dm_target",
                 "awaiting_dm_text",
                 "awaiting_delete_range",
@@ -10499,6 +10501,15 @@ class TelegramBotHandler:
             self._user_state.pop(user_id, None)
             await self._process_user_balance(chat_id, text)
             return
+
+        if state == "awaiting_number_history":
+            if not is_admin:
+                self._user_state.pop(user_id, None)
+            elif text in self._admin_button_texts() or text in ("Admin Panel", "⚙️ Admin Panel"):
+                self._user_state.pop(user_id, None)  # menu button breaks out of the wait
+            else:
+                await self._nh_lookup_text(chat_id, user_id, text)
+                return
 
         if state == "awaiting_user_lookup" and is_admin:
             self._user_state.pop(user_id, None)
@@ -11649,6 +11660,7 @@ class TelegramBotHandler:
                 await self._assign_and_reply(
                     chat_id,
                     user_id,
+                    _via="Custom Number",
                     range_name=candidates[0],
                     service_name="All Platforms",
                     changed=True,
@@ -12365,6 +12377,10 @@ class TelegramBotHandler:
             await self._handle_top_users(chat_id)
             return
 
+        if text == "🔍 Number History" and is_admin:
+            await self._nh_prompt(chat_id, user_id)
+            return
+
         if text in ("UserID Lookup", "User Lookup") and is_admin:
             self._user_state[user_id] = "awaiting_user_lookup"
             await self.send_message(
@@ -12546,7 +12562,7 @@ class TelegramBotHandler:
                      "api_providers_back", "api_back_admin", "wm_", "wd_",
                      "hide_", "switch", "lucky_", "delrange", "railway_", "botupdate_",
                      "apictl_", "notice_", "adminsaj_", "rate_", "stats_",
-                     "ticket_", "ulist_", "banned_", "pwithdraw_", "hot_", "ivasbal_", "panelbal", "ivas_block", "ivas_cache_clear", "ivas_group_test", "ivas_stock")
+                     "ticket_", "ulist_", "banned_", "pwithdraw_", "hot_", "ivasbal_", "panelbal", "ivas_block", "ivas_cache_clear", "ivas_group_test", "ivas_stock", "nh:")
         if data.startswith(_ADMIN_CB) and not self._is_admin(user_id):
             await self.answer_callback(cb_id, "⚠️ Admin only.", show_alert=True)
             return
@@ -15193,6 +15209,7 @@ class TelegramBotHandler:
                         self._user_service[user_id] = sess.get("svc") or "Any Service"
                         await self._assign_and_reply(
                             chat_id, user_id,
+                            _via="Get API Number",
                             range_name=ranges[idx][1],
                             service_name=sess.get("svc"),
                             edit_message_id=int(message_id) if message_id else None,
@@ -15220,6 +15237,10 @@ class TelegramBotHandler:
                     f"✅ ⏳ <b>Number Timer {minutes} min</b> — code na ashle {minutes} min por "
                     "number auto-release hobe, user card eo dekhabe.")
             await self._send_timer(chat_id, user_id, message_id=message_id, note=note)
+            return
+
+        if data.startswith("nh:"):
+            await self._nh_callback(cb_id, chat_id, user_id, message_id, data)
             return
 
         if data.startswith("utab:") and self._is_admin(user_id):
@@ -15583,6 +15604,7 @@ class TelegramBotHandler:
             await self._assign_and_reply(
                 chat_id,
                 user_id,
+                _via="Live Radar",
                 range_name=target_rng,
                 service_name=svc_q or "All Platforms",
                 changed=True,
@@ -16518,7 +16540,363 @@ class TelegramBotHandler:
             str(req.get("provider") or "mk").lower(), "")
         return f"{prefix}{code}"
 
-    async def _assign_and_reply(
+    # ================= 🔍 Number History (Prime 2026-12-27) =================
+    # Admin-only. One page for any number from any panel: panel, every user
+    # who had it (when / how long / via), every SMS + user earning, current
+    # state; IVAS numbers also get a one-tap IVAS website history (shared
+    # 8/min IVAS budget, yields to code checks, honours 429).
+    _NH_PAGE = 8
+    _NH_PROVIDER_NAMES = {"mk": "MK", "ivas": "IVAS", "miahsms": "MiahSMS",
+                          "stex": "STEX", "voltx": "Voltx"}
+
+    def _nh_panel_label(self, provider: str, chat_id: Any, user_id: Any) -> str:
+        # Real panel names only inside the admin's own private chat.
+        if str(chat_id) == str(user_id) and self._is_admin(int(user_id)):
+            return self._NH_PROVIDER_NAMES.get(str(provider or "").lower(), str(provider or "") or "Unknown")
+        return "Prime Number"
+
+    @staticmethod
+    def _nh_dur(sec: Any) -> str:
+        try:
+            s = max(0, int(sec))
+        except (TypeError, ValueError):
+            return "-"
+        if s < 60:
+            return f"{s}s"
+        m, s = divmod(s, 60)
+        if m < 60:
+            return f"{m}m {s}s" if s else f"{m}m"
+        h, m = divmod(m, 60)
+        if h < 24:
+            return f"{h}h {m}m"
+        d, h = divmod(h, 24)
+        return f"{d}d {h}h"
+
+    def _nh_user_label(self, h: dict, uid: Any) -> str:
+        if not uid:
+            return "-"
+        name = (h.get("names") or {}).get(int(uid)) or "User"
+        return f"{html.escape(str(name))} (<code>{int(uid)}</code>)"
+
+    _NH_EVENT_TEXT = {
+        "assigned": "📲 Given to",
+        "watching": "👀 Changed away (watching for late code) —",
+        "used": "✅ Marked used —",
+        "blocked": "⛔ Blocked —",
+        "available": "↩️ Back to pool (released / expired) —",
+        "removed": "🗑 Removed from stock (returned / expired) —",
+    }
+
+    def _nh_current_state(self, h: dict) -> str:
+        cur = h.get("current")
+        if h.get("blocked"):
+            return "⛔ Blocked"
+        if cur is None:
+            reqs = h.get("requests") or []
+            if reqs:
+                st = str(reqs[-1].get("status") or "").lower()
+                return "📲 With user" if st in ("active", "pending", "assigned") else "⌛ Expired / released"
+            return "❔ Not in stock"
+        st = str(cur.get("status") or "")
+        if st == "assigned":
+            return f"📲 With user {self._nh_user_label(h, cur.get('assigned_to'))}"
+        return {
+            "watching": f"👀 Watching (changed away by {self._nh_user_label(h, cur.get('assigned_to'))})",
+            "used": "✅ Used (code received)",
+            "blocked": "⛔ Blocked",
+            "available": "🟢 In pool (free)",
+            "removed": "⌛ Expired / released (not in stock)",
+        }.get(st, html.escape(st) or "-")
+
+    def _nh_nav(self, tab: str, page: int, pages: int, num: str, tail: str) -> list:
+        if pages <= 1:
+            return []
+        row = []
+        if page > 0:
+            row.append({"text": "◀️ Prev", "callback_data": f"nh:{tab}:{page - 1}:{num}{tail}", "style": "primary"})
+        row.append({"text": f"{page + 1}/{pages}", "callback_data": "noop", "style": "primary"})
+        if page + 1 < pages:
+            row.append({"text": "Next ▶️", "callback_data": f"nh:{tab}:{page + 1}:{num}{tail}", "style": "primary"})
+        return [row]
+
+    def _nh_render(self, num: str, tab: str, page: int, chat_id: Any, user_id: Any,
+                   from_uid: int | None = None, web: dict | None = None):
+        h = self.db.number_history(num)
+        tail = f":u{from_uid}" if from_uid else ""
+        provider = h.get("provider") or ""
+        is_ivas = provider == "ivas"
+        panel = self._nh_panel_label(provider, chat_id, user_id)
+        head = [f"🔍 <b>Number History</b> · <code>+{html.escape(h['number'])}</code>",
+                f"🏷 <b>Panel:</b> {html.escape(panel)}"
+                + (f" · <b>Range:</b> {html.escape(str(h.get('range_name') or '-'))}" if h.get("range_name") else ""),
+                ""]
+        lines = list(head)
+        P = self._NH_PAGE
+        extra: list = []
+        if tab == "u":
+            assigns = h["assigns"]
+            pages = max(1, (len(assigns) + P - 1) // P)
+            page = min(max(0, page), pages - 1)
+            lines.append(f"👥 <b>Users who had it ({len(assigns)})</b>")
+            if not assigns:
+                lines.append("\nNo user has taken this number since history recording started.")
+            cur = h.get("current") or {}
+            now = int(time.time())
+            for i, a in enumerate(assigns[page * P:(page + 1) * P], start=page * P + 1):
+                holding = a["end_at"] is None and str(cur.get("status")) == "assigned" \
+                    and str(cur.get("assigned_to") or "") == str(a["user_id"])
+                end = a["end_at"] if a["end_at"] is not None else (now if holding else None)
+                held = self._nh_dur(end - a["at"]) if end else "-"
+                ended = ("still holding" if holding else
+                         {"watching": "changed away", "used": "used", "available": "released",
+                          "removed": "expired / released", "blocked": "blocked",
+                          "assigned": "given to next user"}.get(a["end_event"], "-"))
+                lines.append(
+                    f"\n<b>{i}.</b> {self._nh_user_label(h, a['user_id'])}\n"
+                    f"    📅 {self._fmt_bdt_ts(a['at'])} · via <b>{html.escape(a.get('via') or a.get('service') or '-')}</b>\n"
+                    f"    ⏱ Held: <b>{held}</b> · 📩 Codes: <b>{a.get('codes', 0)}</b> · {ended}")
+            extra += self._nh_nav("u", page, pages, num, tail)
+        elif tab == "s":
+            msgs = h["messages"]
+            pages = max(1, (len(msgs) + P - 1) // P)
+            page = min(max(0, page), pages - 1)
+            total_earn = sum(float(m.get("user_earned_bdt") or 0) for m in msgs)
+            lines.append(f"📩 <b>SMS / Codes ({len(msgs)})</b> · user earning total <b>{total_earn:.2f} ৳</b>")
+            if not msgs:
+                lines.append("\nNo SMS received on this number in the bot yet.")
+            for i, m in enumerate(msgs[page * P:(page + 1) * P], start=page * P + 1):
+                body = html.escape(str(m.get("message") or "")[:160])
+                lines.append(
+                    f"\n<b>{i}.</b> 🕒 {self._fmt_bdt_ts(m.get('created_at'))} · {html.escape(str(m.get('source') or '-'))}\n"
+                    f"    🔑 <code>{html.escape(str(m.get('otp') or '-'))}</code> · 👤 {self._nh_user_label(h, m.get('user_id'))}"
+                    f" · 💰 {float(m.get('user_earned_bdt') or 0):.2f} ৳\n"
+                    f"    <i>{body}</i>")
+            extra += self._nh_nav("s", page, pages, num, tail)
+        elif tab == "t":
+            items: list[tuple[int, int, str]] = []
+            for e in h["events"]:
+                ev = str(e.get("event") or "")
+                label = self._NH_EVENT_TEXT.get(ev, html.escape(ev))
+                if ev == "available" and str(e.get("old_status")) == "blocked":
+                    label = "🔓 Unblocked —"
+                who = self._nh_user_label(h, e.get("user_id")) if e.get("user_id") else "no user"
+                via = f" · via {html.escape(e['via'])}" if ev == "assigned" and e.get("via") else ""
+                items.append((int(e["created_at"]), 0, f"{label} {who}{via}"))
+            for m in h["messages"]:
+                items.append((int(m.get("created_at") or 0), 1,
+                              f"📩 Code <code>{html.escape(str(m.get('otp') or '-'))}</code> "
+                              f"({html.escape(str(m.get('source') or '-'))}) → {self._nh_user_label(h, m.get('user_id'))}"
+                              f" · {float(m.get('user_earned_bdt') or 0):.2f} ৳"))
+            items.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            pages = max(1, (len(items) + P - 1) // P)
+            page = min(max(0, page), pages - 1)
+            lines.append(f"🕓 <b>Timeline ({len(items)})</b> · newest first")
+            if not items:
+                lines.append("\nNothing recorded yet.")
+            for ts, _k, txt in items[page * P:(page + 1) * P]:
+                lines.append(f"\n• {self._fmt_bdt_ts(ts)}\n    {txt}")
+            extra += self._nh_nav("t", page, pages, num, tail)
+        elif tab == "w":
+            lines.append("🌐 <b>IVAS Website History</b> (SMS on this number from the IVAS API, incl. outside the bot)")
+            web = web or {}
+            if web.get("error"):
+                lines.append("\n" + web["error"])
+            else:
+                rows = web.get("rows") or []
+                pages = max(1, (len(rows) + P - 1) // P)
+                page = min(max(0, page), pages - 1)
+                if not rows:
+                    lines.append("\nIVAS returned no SMS for this number (last 7 days).")
+                for i, r in enumerate(rows[page * P:(page + 1) * P], start=page * P + 1):
+                    lines.append(
+                        f"\n<b>{i}.</b> 🕒 {html.escape(r['time'] or '-')} · {html.escape(r['source'] or '-')}"
+                        + (f" · 🔑 <code>{html.escape(r['otp'])}</code>" if r.get("otp") else "")
+                        + f"\n    <i>{html.escape(r['text'][:160])}</i>")
+                if web.get("fetched_at"):
+                    lines.append(f"\n<i>Fetched {self._fmt_bdt_ts(web['fetched_at'])}</i>")
+                extra += self._nh_nav("w", page, pages, num, tail)
+        else:  # overview
+            tab = "o"
+            assigns = h["assigns"]
+            msgs = h["messages"]
+            lines += [
+                f"📌 <b>Now:</b> {self._nh_current_state(h)}",
+                f"👥 <b>Users:</b> {len(assigns)} · 📩 <b>SMS:</b> {len(msgs)}"
+                f" · 💰 <b>User earning:</b> {sum(float(m.get('user_earned_bdt') or 0) for m in msgs):.2f} ৳",
+            ]
+            if assigns:
+                a = assigns[-1]
+                lines.append(f"🕒 <b>Last given:</b> {self._fmt_bdt_ts(a['at'])} → {self._nh_user_label(h, a['user_id'])}"
+                             f" via {html.escape(a.get('via') or a.get('service') or '-')}")
+            if msgs:
+                lines.append(f"📩 <b>Last SMS:</b> {self._fmt_bdt_ts(msgs[0].get('created_at'))}")
+            if h.get("started_at"):
+                lines.append(f"\n<i>History recording started {self._fmt_bdt_ts(h['started_at'])}.</i>")
+        tabs = [
+            [{"text": "📋 Overview", "callback_data": f"nh:o:0:{num}{tail}", "style": "success" if tab == "o" else "primary"},
+             {"text": "👥 Users", "callback_data": f"nh:u:0:{num}{tail}", "style": "success" if tab == "u" else "primary"}],
+            [{"text": "📩 SMS", "callback_data": f"nh:s:0:{num}{tail}", "style": "success" if tab == "s" else "primary"},
+             {"text": "🕓 Timeline", "callback_data": f"nh:t:0:{num}{tail}", "style": "success" if tab == "t" else "primary"}],
+        ]
+        if is_ivas:
+            tabs.append([{"text": "🌐 IVAS Website History", "callback_data": f"nh:w:0:{num}{tail}",
+                          "style": "success" if tab == "w" else "primary"}])
+        if tab == "o":
+            back_cb = f"utab:number:{from_uid}" if from_uid else "nh:a"
+        else:
+            back_cb = f"nh:o:0:{num}{tail}"
+        bottom = [[{"text": "🔄 Refresh", "callback_data": f"nh:{tab}:{page}r:{num}{tail}" if tab != "w" else f"nh:wr:{page}:{num}{tail}",
+                    "style": "primary"}],
+                  [{"text": "🔙 Back", "callback_data": back_cb, "style": "primary"},
+                   {"text": "🏠 Main Menu", "callback_data": "back_to_menu", "style": "danger"}]]
+        return "\n".join(lines), {"inline_keyboard": tabs + extra + bottom}
+
+    async def _nh_prompt(self, chat_id: int, user_id: int) -> None:
+        self._user_state[user_id] = "awaiting_number_history"
+        await self.send_message(
+            chat_id,
+            "🔍 <b>Number History</b>\n\n"
+            "Send the number in any format, e.g. <code>+234 801 234 5678</code>, "
+            "<code>2348012345678</code> or <code>08012345678</code>.\n"
+            "Works for every panel.",
+            reply_markup=cancel_keyboard(),
+        )
+
+    async def _nh_lookup_text(self, chat_id: int, user_id: int, text: str) -> None:
+        found = await asyncio.to_thread(self.db.number_history_find, text)
+        if found.get("error") == "short":
+            await self.send_message(chat_id, "⚠️ Please send a full number (at least 6 digits).",
+                                    reply_markup=cancel_keyboard())
+            return  # keep waiting
+        if found.get("error"):
+            await self.send_message(
+                chat_id,
+                f"⚠️ No history for <code>{html.escape(found.get('digits') or text)}</code> yet.\n"
+                "History is recorded for numbers taken after this update. Send another number or tap Cancel.",
+                reply_markup=cancel_keyboard())
+            return
+        self._user_state.pop(user_id, None)
+        if found.get("candidates"):
+            rows = [[{"text": f"+{c}", "callback_data": f"nh:o:0:{c}", "style": "primary"}]
+                    for c in found["candidates"]]
+            rows.append([{"text": "🔙 Back", "callback_data": "nh:a", "style": "primary"},
+                         {"text": "🏠 Main Menu", "callback_data": "back_to_menu", "style": "danger"}])
+            await self.send_message(chat_id, "🔍 <b>Several numbers match</b> — pick one:",
+                                    reply_markup={"inline_keyboard": rows})
+            return
+        await self.send_message(chat_id, "✅ Found.", reply_markup=self._admin_kb())
+        text_out, markup = await asyncio.to_thread(self._nh_render, found["number"], "o", 0, chat_id, user_id)
+        await self.send_message(chat_id, text_out, reply_markup=markup)
+
+    @staticmethod
+    def _nh_parse_ivas(res: Any, num: str) -> list[dict]:
+        items: list = []
+        if isinstance(res, list):
+            items = res
+        elif isinstance(res, dict):
+            stack = [res]
+            while stack and not items:
+                node = stack.pop(0)
+                for k in ("messages", "data", "items", "results", "sms"):
+                    v = node.get(k)
+                    if isinstance(v, list):
+                        items = v
+                        break
+                    if isinstance(v, dict):
+                        stack.append(v)
+        out = []
+        nd = re.sub(r"\D", "", num)
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            n = re.sub(r"\D", "", str(it.get("number") or it.get("phone_number") or it.get("msisdn") or ""))
+            if n and not (n == nd or (len(n) >= 7 and (nd.endswith(n) or n.endswith(nd)))):
+                continue
+            txt = str(it.get("message") or it.get("sms") or it.get("text") or it.get("content") or it.get("body") or "")
+            out.append({
+                "time": str(it.get("received_at") or it.get("created_at") or it.get("time") or it.get("date") or ""),
+                "source": str(it.get("source") or it.get("sender") or it.get("service") or it.get("from") or ""),
+                "otp": str(it.get("otp") or it.get("code") or ""),
+                "text": txt,
+            })
+        return out
+
+    async def _nh_fetch_ivas_web(self, num: str, force: bool = False) -> dict:
+        cache = getattr(self, "_nh_web_cache", None)
+        if cache is None:
+            cache = self._nh_web_cache = {}
+        hit = cache.get(num)
+        if hit and not force and time.time() - hit["fetched_at"] < 120:
+            return hit
+        if not self.ivas.is_configured:
+            return {"error": "⚠️ IVAS API key is not set in hosting Variables."}
+        since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=7)).strftime("%Y-%m-%d")
+        try:
+            # "stock" class: never takes a slot while a code check waits,
+            # stays inside the shared 8/min IVAS budget.
+            res = await asyncio.wait_for(self.ivas_call(
+                "stock", lambda: self.ivas.get_messages(number=num, per_page=100, start_date=since),
+                max_wait=20.0), timeout=40.0)
+        except IVASError as exc:
+            if exc.status_code == 429:
+                left = max(1, int(self._ivas_budget_state()["blocked_until"] - time.time()))
+                return {"error": f"⏳ IVAS limit reached. Try again in about {left}s (code checks keep priority)."}
+            return {"error": f"⚠️ IVAS error {exc.status_code}."}
+        except asyncio.TimeoutError:
+            res = None
+        except Exception as exc:  # network etc.
+            logger.warning("number history ivas fetch failed: %s", exc)
+            return {"error": "⚠️ Could not reach IVAS right now. Try again shortly."}
+        if res is None:
+            return {"error": "⏳ IVAS is busy with code checks right now. Tap 🔄 Refresh in a few seconds."}
+        data = {"rows": self._nh_parse_ivas(res, num), "fetched_at": int(time.time())}
+        cache[num] = data
+        if len(cache) > 50:
+            for k in sorted(cache, key=lambda k: cache[k]["fetched_at"])[:10]:
+                cache.pop(k, None)
+        return data
+
+    async def _nh_callback(self, cb_id: str, chat_id: int, user_id: int, message_id: Any, data: str) -> None:
+        if not self._is_admin(user_id):
+            await self.answer_callback(cb_id, "⚠️ Admin only.", show_alert=True)
+            return
+        if data == "nh:a":
+            await self.answer_callback(cb_id)
+            await self._nh_prompt(chat_id, user_id)
+            return
+        parts = data.split(":")
+        if len(parts) < 4:
+            await self.answer_callback(cb_id)
+            return
+        tab, page_s, num = parts[1], parts[2], re.sub(r"\D", "", parts[3])
+        from_uid = int(parts[4][1:]) if len(parts) > 4 and parts[4][1:].isdigit() else None
+        refresh = page_s.endswith("r")
+        page_s = page_s.rstrip("r")
+        page = int(page_s) if page_s.isdigit() else 0
+        web = None
+        if tab in ("w", "wr"):
+            await self.answer_callback(cb_id, "🌐 Loading IVAS history…")
+            web = await self._nh_fetch_ivas_web(num, force=(tab == "wr"))
+            tab = "w"
+        else:
+            await self.answer_callback(cb_id, "🔄 Updated" if refresh else "")
+        text_out, markup = await asyncio.to_thread(
+            self._nh_render, num, tab, page, chat_id, user_id, from_uid, web)
+        await self._show(chat_id, text_out, markup, message_id)
+
+    async def _assign_and_reply(self, *args: Any, _via: str | None = None, **kwargs: Any) -> None:
+        """NumberHistory (2026-12-27): label how this number was taken
+        (Get Number / Change / Custom Number / Get API Number / Live Radar)
+        for the history log. Only sets a context label; assignment itself
+        is unchanged."""
+        via = _via or NH_VIA.get() or ("Change" if kwargs.get("changed") else "Get Number")
+        tok = NH_VIA.set(via)
+        try:
+            await self._assign_and_reply_core(*args, **kwargs)
+        finally:
+            NH_VIA.reset(tok)
+
+    async def _assign_and_reply_core(
         self,
         chat_id: int,
         user_id: int,
@@ -18172,6 +18550,7 @@ class TelegramBotHandler:
                     lines.append(f"• <code>+{html.escape(str(a.get('number') or ''))}</code> ({html.escape(str(a.get('service_name') or ''))})")
             else:
                 lines.append("\nEkhon kono active number nai.")
+            _nh_nums = [str(a.get("number") or "") for a in active[:6] if a.get("number")]
             details = self.db.get_user_code_details(uid, limit=1, offset=0)
             if details["numbers"]:
                 lines.append("\n📱 <b>Number-wise Codes (1 number e koyta):</b>")
@@ -18180,6 +18559,18 @@ class TelegramBotHandler:
                         f"• <code>+{html.escape(str(nm['number']))}</code> — "
                         f"<b>{nm['codes']} code</b> ({html.escape(str(nm.get('services') or ''))})"
                     )
+                    if str(nm["number"]) not in _nh_nums and len(_nh_nums) < 8:
+                        _nh_nums.append(str(nm["number"]))
+            _nh_row: list[dict[str, Any]] = []
+            for _n in _nh_nums[:8]:
+                _d = re.sub(r"\D", "", _n)
+                if not _d:
+                    continue
+                _nh_row.append({"text": f"🔍 +{_d}", "callback_data": f"nh:o:0:{_d}:u{uid}", "style": "primary"})
+                if len(_nh_row) == 2:
+                    extra.append(_nh_row); _nh_row = []
+            if _nh_row:
+                extra.append(_nh_row)
         else:  # action
             banned = bool(u.get("is_banned"))
             lines += [

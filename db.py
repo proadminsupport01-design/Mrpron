@@ -8,6 +8,8 @@ import json
 import os
 import re
 import sqlite3
+import contextlib
+import contextvars
 import threading
 import time
 import uuid
@@ -103,15 +105,23 @@ _SYNC_TABLES = [
     "mk_requests", "seen_sms_ids", "hidden_ranges", "hidden_services",
     "enabled_services", "enabled_ranges", "enabled_service_ranges", "user_logs", "dynamic_ranges",
     "custom_user_rates", "custom_ranges", "withdraw_requests", "messages", "radar_hits",
+    "number_events",
 ]
+# NumberHistory 2026-12-27 (Prime): every number taken from now on gets a
+# durable event log (given / changed away / back to pool / used / blocked),
+# written by SQLite triggers on `numbers`, so every provider and every path
+# is covered without touching the assignment code. Label of the path that
+# gave the number (Get Number / Change / Custom Number / Get API Number /
+# Live Radar) comes from this context var.
+NH_VIA: contextvars.ContextVar[str] = contextvars.ContextVar("nh_via", default="")
 # Boro history table: full na pathiye shudhu notun row pathai, tai sync atke na
-_APPEND_TABLES = {"messages", "radar_hits", "user_logs"}  # seen_sms_ids e id column nai, full jabe
+_APPEND_TABLES = {"messages", "radar_hits", "user_logs", "number_events"}  # seen_sms_ids e id column nai, full jabe
 # User code/balance/history: restore/push e kokhono DELETE-replace na,
 # shudhu union-merge. Supabase lagging/khali holeo local count 0 hobe na.
 _PROTECTED_TABLES = {
     "users", "messages", "withdraw_requests", "user_logs", "radar_hits",
     "deliveries", "seen_sms_ids", "user_number_history", "mk_requests",
-    "settings",
+    "settings", "number_events",
 }
 # NoDataLoss 2026-12-26: runtime/handover keys never go through the generic
 # settings push/restore (each instance writes them directly).
@@ -123,17 +133,20 @@ _CRITICAL_TABLES = _PROTECTED_TABLES
 # Append-style tables: push only NEW local rows (rowid watermark), not the
 # whole table every cycle (149k messages full diff made the push lag).
 _INCR_TABLES = {"messages", "radar_hits", "user_logs", "deliveries",
-                "seen_sms_ids", "user_number_history", "mk_requests"}
+                "seen_sms_ids", "user_number_history", "mk_requests", "number_events"}
 _TIME_COLS = {"messages": "created_at", "radar_hits": "created_at",
               "user_logs": "created_at", "deliveries": "received_at",
-              "seen_sms_ids": "seen_at", "withdraw_requests": "created_at"}
+              "seen_sms_ids": "seen_at", "withdraw_requests": "created_at",
+              "number_events": "created_at"}
 _PUSH_BATCH = 1000
 _NATURAL_KEYS = {
     "messages": ("number", "otp", "message", "created_at", "user_id"),
     "user_logs": ("user_id", "action", "created_at"),
     "radar_hits": ("source", "number", "created_at"),
     "withdraw_requests": ("user_id", "amount_bdt", "account", "created_at"),
+    "number_events": ("number", "event", "user_id", "created_at"),
 }
+_UID_TABLES = {"messages", "number_events"}
 
 
 class _LocalConn:
@@ -163,6 +176,9 @@ class _LocalConn:
                 self._owner._live_writes_during_restore += 1
             if not getattr(self._owner,'_suppress_dirty',False):
                 self._owner._dirty_tables.add(m.group(1))
+                if m.group(1) == "numbers":
+                    # trigger-written history rows (NumberHistory)
+                    self._owner._dirty_tables.add("number_events")
 
     def execute(self, sql: str, params: Any = ()) -> Any:
         self._mark(sql)
@@ -240,6 +256,7 @@ class BotDatabase:
         self.sync_error: str = ''
         self._pg_ensured: bool = False
         self._init_schema()
+        self._nh_set_off(True)   # restore/boot writes are not history
         self._dirty_tables.clear()
         # Restore must never hang startup (Supabase hang = no polling =
         # every button dead). Bounded wait; abort flag stops the thread
@@ -270,6 +287,7 @@ class BotDatabase:
         except Exception:
             pass
         self._suppress_dirty=False
+        self._nh_set_off(False)
         self._dirty_tables.clear()
         if self._is_pg:
             threading.Thread(target=self._sync_loop, daemon=True).start()
@@ -329,7 +347,7 @@ class BotDatabase:
                                 pass
                 except Exception:
                     pass
-                _prio=['settings','enabled_services','enabled_ranges','enabled_service_ranges','hidden_services','hidden_ranges','custom_ranges','dynamic_ranges','custom_user_rates','users']
+                _prio=['settings','enabled_services','enabled_ranges','enabled_service_ranges','hidden_services','hidden_ranges','custom_ranges','dynamic_ranges','custom_user_rates','users','number_events']
                 _order=_prio+[t for t in _SYNC_TABLES if t not in _prio]
                 _failed=[]
                 for table in _order:
@@ -437,7 +455,7 @@ class BotDatabase:
         # ExactMatch: every new message row carries a unique row_uid, so two
         # real rows with the same text in the same second are never merged
         # into one in Supabase (that made restart counts drop).
-        if table == "messages":
+        if table in _UID_TABLES:
             try:
                 _u = row["row_uid"]
             except Exception:
@@ -529,6 +547,16 @@ class BotDatabase:
             "created_at INTEGER NOT NULL DEFAULT 0, "
             "UNIQUE (service_name, country, range_code, provider))"
         )
+        try:
+            pg.execute(
+                "CREATE TABLE IF NOT EXISTS number_events "
+                "(id BIGSERIAL PRIMARY KEY, number TEXT NOT NULL, event TEXT NOT NULL, "
+                "old_status TEXT NOT NULL DEFAULT '', user_id BIGINT, prev_user_id BIGINT, "
+                "range_name TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL DEFAULT '', "
+                "via TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL, row_uid TEXT)")
+            pg.execute("CREATE INDEX IF NOT EXISTS idx_nh_number ON number_events (number)")
+        except Exception as exc:
+            print(f"[sync] number_events table: {exc}", flush=True)
         # Time-window lookups for incremental push / handover catch-up.
         for _t, _c in _TIME_COLS.items():
             try:
@@ -570,7 +598,7 @@ class BotDatabase:
                 tcol = _TIME_COLS.get(table, "created_at")
                 lo = min(int(r[tcol] or 0) for r in rows)
                 hi = max(int(r[tcol] or 0) for r in rows)
-                kc = ",".join(_NATURAL_KEYS[table]) + (",row_uid" if table == "messages" else "")
+                kc = ",".join(_NATURAL_KEYS[table]) + (",row_uid" if table in _UID_TABLES else "")
                 remote_keys = {self._nat_key(table, x) for x in pg.execute(
                     f"SELECT {kc} FROM {table} WHERE {tcol} >= ? AND {tcol} <= ?", (lo, hi)).fetchall()}
                 ins_cols = [c for c in cols if c != "id"]
@@ -845,7 +873,7 @@ class BotDatabase:
                     if str(r["key"]).startswith("total_earned")}
                 pulled: dict[str, list] = {}
                 for t in ("messages", "radar_hits", "user_logs", "deliveries",
-                          "seen_sms_ids", "withdraw_requests"):
+                          "seen_sms_ids", "withdraw_requests", "number_events"):
                     tc = _TIME_COLS[t]
                     pulled[t] = pg.execute(f"SELECT * FROM {t} WHERE {tc} >= ?", (since,)).fetchall()
                 for t in ("user_number_history", "mk_requests"):
@@ -950,7 +978,8 @@ class BotDatabase:
                     info.update(ok=True, empty_remote=True)
                     return info
                 window: dict[str, list] = {}
-                for t in ("messages", "radar_hits", "user_logs", "deliveries", "seen_sms_ids"):
+                for t in ("messages", "radar_hits", "user_logs", "deliveries", "seen_sms_ids",
+                          "number_events"):
                     tc = _TIME_COLS[t]
                     window[t] = pg.execute(f"SELECT * FROM {t} WHERE {tc} >= ?", (since,)).fetchall()
                 full_pk = {t: pg.execute(f"SELECT * FROM {t}").fetchall()
@@ -959,6 +988,7 @@ class BotDatabase:
                 replace = {t: pg.execute(f"SELECT * FROM {t}").fetchall()
                            for t in _SYNC_TABLES if t not in _PROTECTED_TABLES}
             self._suppress_dirty = True
+            self._nh_set_off(True)
             try:
                 with self._connect() as conn:
                     def _cols(t: str) -> list[str]:
@@ -1009,6 +1039,7 @@ class BotDatabase:
                             [tuple(r[c] for c in cols) for r in rows])
             finally:
                 self._suppress_dirty = False
+                self._nh_set_off(False)
             # Everything local now exists in Supabase: nothing to push back.
             self._init_watermarks(self._local_max_rowids(), full=False)
             with self._dirty_lock:
@@ -1294,11 +1325,14 @@ class BotDatabase:
             for _idx in (
                 "CREATE INDEX IF NOT EXISTS idx_messages_user_created ON messages(user_id, created_at)",
                 "CREATE INDEX IF NOT EXISTS idx_mk_requests_user ON mk_requests(user_id)",
+                "CREATE INDEX IF NOT EXISTS idx_mk_requests_number ON mk_requests(number)",
+                "CREATE INDEX IF NOT EXISTS idx_messages_number ON messages(number)",
             ):
                 try:
                     conn.execute(_idx)
                 except Exception:
                     pass
+            self._init_number_history(conn)
 
     def _migrate_columns(self, conn: Any) -> None:
         """Auto-add any missing columns to existing tables without losing data."""
@@ -1367,6 +1401,222 @@ class BotDatabase:
             "INSERT OR IGNORE INTO settings (key, value) VALUES ('total_earned_usd', ?)",
             (init_usd,),
         )
+
+    # ---------------- NumberHistory (Prime 2026-12-27) ----------------
+    _NH_TRACK = ("assigned", "watching", "used", "blocked")
+
+    def _init_number_history(self, conn: Any) -> None:
+        """Durable per-number event log. SQLite triggers on `numbers` write
+        one row for every real state change (all providers, all paths),
+        starting now. Stock churn (available<->removed) is not logged.
+        A change identical to the number's last logged state is skipped, so
+        restore/handover rewrites never create fake events."""
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS number_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                number TEXT NOT NULL,
+                event TEXT NOT NULL,
+                old_status TEXT NOT NULL DEFAULT '',
+                user_id INTEGER,
+                prev_user_id INTEGER,
+                range_name TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                via TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                row_uid TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_number_events_number
+                ON number_events (number, created_at);
+            CREATE INDEX IF NOT EXISTS idx_number_events_created
+                ON number_events (created_at);
+            CREATE TABLE IF NOT EXISTS nh_ctx (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL DEFAULT ''
+            );
+            INSERT OR IGNORE INTO nh_ctx (k, v) VALUES ('off', '0');
+            INSERT OR IGNORE INTO nh_ctx (k, v) VALUES ('via', '');
+            """
+        )
+        prov = ("COALESCE((SELECT r.provider FROM mk_requests r WHERE r.number = NEW.number "
+                "ORDER BY r.created_at DESC, r.request_id DESC LIMIT 1), "
+                "CASE WHEN NEW.ivas_pos IS NOT NULL THEN 'ivas' ELSE '' END)")
+        last_same = ("EXISTS (SELECT 1 FROM (SELECT e.event AS ev, e.user_id AS uid "
+                     "FROM number_events e WHERE e.number = NEW.number "
+                     "ORDER BY e.created_at DESC, e.id DESC LIMIT 1) l "
+                     "WHERE l.ev = NEW.status AND l.uid IS {uid})")
+        off = "COALESCE((SELECT v FROM nh_ctx WHERE k='off'), '0') <> '1'"
+        ins_vals = ("(number, event, old_status, user_id, prev_user_id, range_name, provider, "
+                    "via, created_at, row_uid) VALUES (NEW.number, NEW.status, {old}, {uid}, {prev}, "
+                    "COALESCE(NEW.range_name, ''), " + prov + ", "
+                    "COALESCE((SELECT v FROM nh_ctx WHERE k='via'), ''), "
+                    "CAST(strftime('%s','now') AS INTEGER), lower(hex(randomblob(8))))")
+        conn.execute("DROP TRIGGER IF EXISTS nh_numbers_ins")
+        conn.execute("DROP TRIGGER IF EXISTS nh_numbers_upd")
+        conn.execute(
+            "CREATE TRIGGER nh_numbers_ins AFTER INSERT ON numbers "
+            "WHEN NEW.status IN ('assigned','watching','used','blocked') AND " + off +
+            " AND NOT " + last_same.format(uid="NEW.assigned_to") +
+            " BEGIN INSERT INTO number_events " +
+            ins_vals.format(old="''", uid="NEW.assigned_to", prev="NULL") + "; END")
+        conn.execute(
+            "CREATE TRIGGER nh_numbers_upd AFTER UPDATE OF status, assigned_to ON numbers "
+            "WHEN (OLD.status IS NOT NEW.status OR OLD.assigned_to IS NOT NEW.assigned_to) "
+            "AND NOT (COALESCE(OLD.status,'') IN ('available','removed','') "
+            "AND NEW.status IN ('available','removed')) AND " + off +
+            " AND NOT " + last_same.format(uid="COALESCE(NEW.assigned_to, OLD.assigned_to)") +
+            " BEGIN INSERT INTO number_events " +
+            ins_vals.format(old="COALESCE(OLD.status,'')",
+                            uid="COALESCE(NEW.assigned_to, OLD.assigned_to)",
+                            prev="OLD.assigned_to") + "; END")
+        # Same user gets the same number again later (new provider request
+        # for a number already in their hands): status/owner unchanged, only
+        # assigned_at moves forward -> still a new "given" row.
+        conn.execute("DROP TRIGGER IF EXISTS nh_numbers_regive")
+        conn.execute(
+            "CREATE TRIGGER nh_numbers_regive AFTER UPDATE OF assigned_at ON numbers "
+            "WHEN OLD.status = 'assigned' AND NEW.status = 'assigned' "
+            "AND OLD.assigned_to IS NEW.assigned_to AND NEW.assigned_to IS NOT NULL "
+            "AND COALESCE(NEW.assigned_at, 0) > COALESCE(OLD.assigned_at, 0) AND " + off +
+            " BEGIN INSERT INTO number_events " +
+            ins_vals.format(old="'assigned'", uid="NEW.assigned_to", prev="OLD.assigned_to") + "; END")
+        conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('nh_started_at', ?)",
+                     (str(int(time.time())),))
+
+    def _nh_set_off(self, off: bool) -> None:
+        try:
+            with self._connect() as conn:
+                conn.execute("UPDATE nh_ctx SET v=? WHERE k='off'", ("1" if off else "0",))
+        except Exception:
+            pass
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _nh_via_scope(conn: Any):
+        """Label (Get Number / Change / ...) for history rows written inside
+        this transaction; always cleared again before commit."""
+        via = NH_VIA.get()
+        if via:
+            conn.execute("UPDATE nh_ctx SET v=? WHERE k='via'", (via[:40],))
+        try:
+            yield
+        finally:
+            if via:
+                conn.execute("UPDATE nh_ctx SET v='' WHERE k='via'")
+
+    def nh_started_at(self) -> int:
+        try:
+            return int(self.get_setting("nh_started_at", "0") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def number_history_find(self, raw: str) -> dict[str, Any]:
+        """Resolve admin input (any format) to stored number(s).
+        Exact digits first; else unique suffix (local form without country
+        code / leading 0). Returns {"number": str} or {"candidates": [...]}."""
+        digits = re.sub(r"\D", "", str(raw or ""))
+        if len(digits) < 6:
+            return {"error": "short"}
+        tables = ("numbers", "number_events", "mk_requests", "messages")
+        with self._connect() as conn:
+            for t in tables:
+                if conn.execute(f"SELECT 1 FROM {t} WHERE number = ? LIMIT 1", (digits,)).fetchone():
+                    return {"number": digits}
+            tail = digits.lstrip("0")
+            if len(tail) < 6:
+                return {"error": "notfound", "digits": digits}
+            found: list[str] = []
+            for t in tables:
+                for r in conn.execute(
+                        f"SELECT DISTINCT number FROM {t} WHERE number LIKE ? LIMIT 10",
+                        ("%" + tail,)).fetchall():
+                    n = str(r["number"])
+                    if n not in found:
+                        found.append(n)
+                if len(found) > 8:
+                    break
+        if len(found) == 1:
+            return {"number": found[0]}
+        if found:
+            return {"candidates": found[:8]}
+        return {"error": "notfound", "digits": digits}
+
+    def number_history(self, number: str) -> dict[str, Any]:
+        num = re.sub(r"\D", "", str(number or ""))
+        with self._connect() as conn:
+            cur = conn.execute(
+                "SELECT number, range_name, status, assigned_to, assigned_at, "
+                "has_received_sms, ivas_pos FROM numbers WHERE number = ?", (num,)).fetchone()
+            events = [dict(r) for r in conn.execute(
+                "SELECT * FROM number_events WHERE number = ? ORDER BY created_at, id",
+                (num,)).fetchall()]
+            reqs = [dict(r) for r in conn.execute(
+                "SELECT request_id, user_id, country, range_code, service_name, status, "
+                "provider, created_at FROM mk_requests WHERE number = ? ORDER BY created_at",
+                (num,)).fetchall()]
+            msgs = [dict(r) for r in conn.execute(
+                "SELECT id, user_id, source, message, otp, provider, range_name, "
+                "user_earned_bdt, created_at FROM messages WHERE number = ? "
+                "ORDER BY created_at DESC, id DESC", (num,)).fetchall()]
+            uids = {int(x["user_id"]) for x in events + reqs + msgs if x.get("user_id")}
+            if cur is not None and cur["assigned_to"]:
+                uids.add(int(cur["assigned_to"]))
+            names: dict[int, str] = {}
+            if uids:
+                ph = ",".join("?" * len(uids))
+                for r in conn.execute(
+                        f"SELECT user_id, full_name, username FROM users WHERE user_id IN ({ph})",
+                        tuple(uids)).fetchall():
+                    names[int(r["user_id"])] = str(r["full_name"] or r["username"] or r["user_id"])
+        provider = ""
+        for src in (reversed(events), reversed(reqs), msgs):
+            for x in src:
+                if x.get("provider"):
+                    provider = str(x["provider"])
+                    break
+            if provider:
+                break
+        if not provider and cur is not None and cur["ivas_pos"] is not None:
+            provider = "ivas"
+        # One row per time the number was given to someone.
+        assigns: list[dict[str, Any]] = []
+        for i, e in enumerate(events):
+            if e["event"] != "assigned" or not e.get("user_id"):
+                continue
+            end_at, end_ev = None, ""
+            for f in events[i + 1:]:
+                if f["event"] in ("used", "available", "removed", "blocked") or (
+                        f["event"] == "assigned" and f.get("user_id") != e.get("user_id")):
+                    end_at, end_ev = int(f["created_at"]), str(f["event"])
+                    break
+            assigns.append({"user_id": int(e["user_id"]), "at": int(e["created_at"]),
+                            "via": e.get("via") or "", "end_at": end_at, "end_event": end_ev,
+                            "source": "log"})
+        logged = {(a["user_id"], a["at"] // 60) for a in assigns}
+        for r in reqs:  # provider requests (also older ones, if kept)
+            if not r.get("user_id"):
+                continue
+            key = (int(r["user_id"]), int(r["created_at"] or 0) // 60)
+            if key in logged or any(a["user_id"] == key[0] and abs(a["at"] - int(r["created_at"] or 0)) <= 120
+                                    for a in assigns):
+                continue
+            assigns.append({"user_id": int(r["user_id"]), "at": int(r["created_at"] or 0),
+                            "via": "", "end_at": None, "end_event": "", "source": "request",
+                            "service": r.get("service_name") or ""})
+        assigns.sort(key=lambda a: a["at"])
+        for a in assigns:
+            a["codes"] = sum(1 for m in msgs if m.get("user_id") and int(m["user_id"]) == a["user_id"])
+        blocked = False
+        try:
+            blocked = self._is_ivas_blocked(num)
+        except Exception:
+            pass
+        return {"number": num, "current": dict(cur) if cur is not None else None,
+                "events": events, "requests": reqs, "messages": msgs, "assigns": assigns,
+                "names": names, "provider": provider, "blocked": blocked,
+                "range_name": (cur["range_name"] if cur is not None else
+                               (reqs[-1]["country"] if reqs else (msgs[0]["range_name"] if msgs else ""))),
+                "started_at": self.nh_started_at()}
 
     def upsert_user(self, user_id: int, full_name: str, username: str | None) -> bool:
         """Insert or update user; return True if this is a brand-new user."""
@@ -1649,7 +1899,7 @@ class BotDatabase:
     ) -> dict[str, Any] | None:
         """Release user's previous number (marking it 'used' if it got SMS) and assign a fresh one."""
         now = int(time.time())
-        with self._connect() as conn:
+        with self._connect() as conn, self._nh_via_scope(conn):
             self._release_current_for_user(conn, user_id, watch=True)
 
             row = None
@@ -1751,7 +2001,7 @@ class BotDatabase:
         _lk = getattr(type(self), "_ivas_claim_lock", None)
         if _lk is None:
             _lk = type(self)._ivas_claim_lock = threading.Lock()
-        with _lk, self._connect() as conn:
+        with _lk, self._connect() as conn, self._nh_via_scope(conn):
             self._release_current_for_user(conn, user_id, watch=True)
             placeholders = ",".join("?" for _ in names)
             rows = conn.execute(
@@ -2526,7 +2776,7 @@ class BotDatabase:
     ) -> None:
         clean_num = number.strip().lstrip("+")
         now = int(time.time())
-        with self._connect() as conn:
+        with self._connect() as conn, self._nh_via_scope(conn):
             conn.execute(
                 """
                 INSERT INTO mk_requests (request_id, user_id, number, country, range_code, service_name, status, expires_at, card_message_id, created_at)
@@ -2570,7 +2820,7 @@ class BotDatabase:
             clean_num = number.strip().lstrip("+")
             req_params.append((req_id, uid, clean_num, country or "Unknown", range_code, service_name, expires_at, card_msg_id, provider, now))
             num_params.append((clean_num, country or range_code or "Unknown", uid, now, now))
-        with self._connect() as conn:
+        with self._connect() as conn, self._nh_via_scope(conn):
             conn.executemany(
                 """
                 INSERT INTO mk_requests (request_id, user_id, number, country, range_code, service_name, status, expires_at, card_message_id, provider, created_at)
