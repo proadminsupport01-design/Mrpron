@@ -83,7 +83,26 @@ def _digits_only(v) -> str:
     d="".join(ch for ch in str(v or "") if ch.isdigit())
     return d[2:] if d.startswith("00") and len(d)>9 else d
 
+def _looks_like_otp_item(x) -> bool:
+    """Dict carrying a number / code / SMS-ish field (any nesting)."""
+    if not isinstance(x, dict) or not x:
+        return False
+    for k, v in x.items():
+        key = "".join(ch for ch in str(k).lower() if ch.isalnum())
+        if any(t in key for t in ("number", "phone", "msisdn", "mobile",
+                                  "otp", "code", "sms", "message", "range")):
+            if v not in (None, "", [], {}):
+                return True
+        if isinstance(v, dict) and _looks_like_otp_item(v):
+            return True
+    return False
+
 def _2oo9_items(res, *keys):
+    # Known envelope keys first (unchanged behaviour), then a generic
+    # search: Prime 2027-01-01 STEX had a provider update and codes
+    # stopped entirely, so a renamed envelope key must not silently
+    # yield zero items. Generic fallback = first list of OTP-shaped
+    # dicts found anywhere in the response (depth-capped).
     if isinstance(res, list): return [x for x in res if isinstance(x,dict)]
     if not isinstance(res,dict): return []
     pools=[res, res.get("data")]
@@ -96,13 +115,80 @@ def _2oo9_items(res, *keys):
                 if isinstance(v,dict):
                     for kk in keys+("otps","hits","items","results"):
                         if isinstance(v.get(kk),list): return [x for x in v[kk] if isinstance(x,dict)]
-    return []
+    found: list = []
+    def _walk(node, depth=0):
+        if found or depth > 5:
+            return
+        if isinstance(node, list):
+            dicts = [x for x in node if isinstance(x, dict)]
+            if dicts and any(_looks_like_otp_item(x) for x in dicts):
+                found.extend(dicts)
+                return
+            for v in node:
+                _walk(v, depth + 1)
+        elif isinstance(node, dict):
+            for v in node.values():
+                _walk(v, depth + 1)
+                if found:
+                    return
+    _walk(res)
+    return found
 
 def _first_field(item,*keys):
+    # Top level first (unchanged), then nested dicts: a provider
+    # update may nest number/id/time under data/request/etc.
+    if not isinstance(item, dict):
+        return ""
     for k in keys:
         v=item.get(k)
         if v not in (None,""): return v
+    for v in item.values():
+        if isinstance(v, dict):
+            got = _first_field(v, *keys)
+            if got not in (None, ""):
+                return got
     return ""
+
+def _item_number(item) -> str:
+    """Assigned number from an item, any number-like field/nesting."""
+    raw = _first_field(item, "number", "full_number", "no_plus_number",
+                       "phone", "msisdn", "mobile", "phone_number",
+                       "virtual_number", "assigned_number", "num")
+    if _digits_only(raw):
+        return _digits_only(raw)
+    best = ""
+    def _walk(node):
+        nonlocal best
+        if best or not isinstance(node, dict):
+            return
+        for k, v in node.items():
+            key = "".join(ch for ch in str(k).lower() if ch.isalnum())
+            if isinstance(v, (str, int)) and any(
+                    t in key for t in ("number", "phone", "msisdn", "mobile")):
+                d = _digits_only(v)
+                if 7 <= len(d) <= 15:
+                    best = d
+                    return
+            if isinstance(v, dict):
+                _walk(v)
+    _walk(item if isinstance(item, dict) else {})
+    return best
+
+def _item_key_paths(item, limit=40) -> list[str]:
+    """Nested key paths for diagnostics (shape proof in Live Log)."""
+    out: list[str] = []
+    def _walk(node, prefix=""):
+        if len(out) >= limit or not isinstance(node, dict):
+            return
+        for k, v in node.items():
+            path = f"{prefix}{k}"
+            out.append(path)
+            if isinstance(v, dict):
+                _walk(v, path + ".")
+            elif isinstance(v, list) and v and isinstance(v[0], dict):
+                _walk(v[0], path + "[].")
+    _walk(item if isinstance(item, dict) else {})
+    return out[:limit]
 
 # Provider items may carry a masked code field (000000) in one key and the
 # full SMS in another (Prime 2026-12-23 Voltx panel copy). Collect every
@@ -226,6 +312,32 @@ async def _deliver_user_first_then_group(user_coro, group_coro=None,
     return group_task
 
 
+def _clog_event(bot, prov, status, number="", wait_s=None, reason="",
+                key=None) -> None:
+    """📜 Code Log event (admin API Control page, in-memory only).
+
+    Every provider records delivered / waiting / error events so a
+    late code on any API is visible in API Control (Prime 2027-01-01).
+    Never stores a full code or full number (recorder keeps last 4)."""
+    try:
+        fn = getattr(bot, "_code_log_record", None)
+        if fn:
+            fn(prov, status, number=number, wait_s=wait_s,
+               reason=reason, key=key)
+    except Exception:
+        pass
+
+
+def _clog_wait_assignment(req_info) -> float:
+    """Wait seconds from assignment (request created_at) to now."""
+    import time as _t
+    try:
+        return max(0.0, _t.time() - float(
+            (req_info or {}).get("created_at") or _t.time()))
+    except Exception:
+        return 0.0
+
+
 async def _auto_cleanup_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
     """Periodically auto-remove unused numbers, auto-hide dead ranges, and weekly-clean logs/cache (>7 days)."""
     while not stop_event.is_set():
@@ -293,6 +405,9 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                 _mk_masked_logged.add(sms_id)
                 if len(_mk_masked_logged) > 500: _mk_masked_logged.clear()
                 logger.warning("mk otp masked-only, waiting for full sms keys=%s", sorted(m.keys()))
+                _clog_event(bot, "mk", "masked",
+                            number=str(req_info.get("number") or ""),
+                            key=f"mk:{sms_id}")
             return
         if not await asyncio.to_thread(db.mark_sms_id_seen, sms_id):
             return
@@ -338,6 +453,7 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
         user_text, user_otp = _user_otp_text(payload, code_count=code_count, show_flag=db.get_setting("country_flag_enabled", "on") != "off", box_style=db.get_setting("box_style_enabled", "off") == "on")
         final_otp = otp or user_otp
 
+        _mk_user_ok = []
         async def _send_user() -> None:
             try:
                 await bot.send_message(
@@ -345,6 +461,7 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                     user_text,
                     reply_markup=user_otp_inline_keyboard(final_otp, added_tk=user_earn),
                 )
+                _mk_user_ok.append(True)
             except Exception as exc:
                 logger.warning("Failed to deliver OTP to user %s: %s", req_info["user_id"], exc)
 
@@ -365,6 +482,13 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
         async with tg_sem:
             await _deliver_user_first_then_group(
                 _send_user(), _send_group(), semaphore=tg_sem)
+        if _mk_user_ok:
+            _clog_event(bot, "mk", "delivered", number=num,
+                        wait_s=_clog_wait_assignment(req_info),
+                        key=f"mk:{sms_id}" if sms_id else None)
+        else:
+            _clog_event(bot, "mk", "error", number=num,
+                        reason="user send failed")
         user_earn = await bot.apply_lucky_code(int(req_info["user_id"]), user_earn)
         await bot.notify_withdraw_unlocked(int(req_info["user_id"]), user_earn)
 
@@ -437,13 +561,21 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                         await asyncio.gather(*deliver_tasks, return_exceptions=True)
 
                 except MKNetworkError as exc:
+                    _pend = str(mk_reqs[0].get("number") or "") if mk_reqs else ""
                     if exc.status_code == 429:
                         logger.warning("MK /check/status rate-limited (429); backing off 8s")
+                        _clog_event(bot, "mk", "error", number=_pend,
+                                    reason="rate limited (429)")
                         await asyncio.sleep(8)
                     else:
                         logger.warning("MK /check/status error (%s): %s", exc.status_code, exc.message)
+                        _clog_event(bot, "mk", "error", number=_pend,
+                                    reason=f"HTTP {exc.status_code}")
                 except Exception as exc:
                     logger.exception("Unexpected MK poll error: %s", exc)
+                    _clog_event(bot, "mk", "error",
+                                number=str(mk_reqs[0].get("number") or "") if mk_reqs else "",
+                                reason=type(exc).__name__)
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=max(1.0, MK_POLL_INTERVAL_SECONDS))
@@ -796,13 +928,27 @@ async def _process_ivas_message(bot, m, live: bool = False) -> str:
     src = str(_deep("source", "sender", "service", "from",
                     "platform") or "Service").strip()
     otp, msg_txt = _resolve_item_otp(m)
-    if not num or (not otp and not msg_txt):
-        return "skip"  # masked-only / no number: retry, never 000000
     rng_name = str(_deep("range_name", "range", "range_code")
                    or "Unknown").strip()
     rec_at = str(_deep("received_at", "created_at", "time",
                        "date", "timestamp") or "").strip()
     mid = str(_deep("id", "message_id", "sms_id") or "").strip()
+    if not num or (not otp and not msg_txt):
+        if num:
+            # Masked-only: waiting event (once per SMS), retry next
+            # poll/webhook; never deliver 000000.
+            import time as _t
+            _ms = getattr(bot, "_ivas_masked_since", None)
+            if _ms is None:
+                _ms = bot._ivas_masked_since = {}
+            _mk = f"ivas:{mid}" if mid else f"ivas:{num}:{src}:{rec_at}"
+            _nk = f"ivas-num:{num}"
+            if _nk not in _ms:
+                _ms[_nk] = _t.monotonic()
+                if len(_ms) > 500:
+                    _ms.clear(); _ms[_nk] = _t.monotonic()
+                _clog_event(bot, "ivas", "masked", number=num, key=_mk)
+        return "skip"  # masked-only / no number: retry, never 000000
     sms_key = f"ivas:{mid}" if mid else f"ivas:{num}:{src}:{rec_at}:{msg_txt[:40]}"
     if await asyncio.to_thread(db.is_sms_id_seen, sms_key):
         return "seen"
@@ -814,6 +960,8 @@ async def _process_ivas_message(bot, m, live: bool = False) -> str:
         logger.warning("ivas sms unmatched (retry): num=...%s src=%s "
                        "console=%s group_id=%s", num[-4:], src, console_on,
                        bool(TELEGRAM_LOG_CHAT_ID))
+        _clog_event(bot, "ivas", "waiting", number=num,
+                    reason="owner not matched yet", key=sms_key)
         return "unmatched"
     rate_bdt, rate_usd = _provider_rate(rng_name, num)
     user_earn = 0.0
@@ -909,6 +1057,27 @@ async def _process_ivas_message(bot, m, live: bool = False) -> str:
             delivered.append("group")
     if owner_id is not None and user_ok:
         await asyncio.to_thread(db.mark_sms_id_seen, sms_key)
+        import time as _t
+        _ms = getattr(bot, "_ivas_masked_since", {}) or {}
+        _since = _ms.pop(f"ivas-num:{num}", None)
+        if _since is not None:
+            _wait = _t.monotonic() - _since
+        else:
+            _wait = 0.0
+            try:
+                for _r in await asyncio.to_thread(db.list_assigned_numbers, 200):
+                    _rn = "".join(ch for ch in str(_r.get("number") or "")
+                                  if ch.isdigit())
+                    if _rn and (_rn == num or num.endswith(_rn)
+                                or _rn.endswith(num)):
+                        if _r.get("assigned_at"):
+                            _wait = max(0.0, _t.time()
+                                        - float(_r["assigned_at"]))
+                        break
+            except Exception:
+                pass
+        _clog_event(bot, "ivas", "delivered", number=num,
+                    wait_s=_wait, key=sms_key)
         async def _ivas_after_user() -> None:
             try:
                 earn = await bot.apply_lucky_code(owner_id, user_earn)
@@ -922,6 +1091,8 @@ async def _process_ivas_message(bot, m, live: bool = False) -> str:
         "ivas sms delivered %s num=...%s src=%s",
         "+".join(delivered) or "none", num[-4:], src)
     if owner_id is not None and not user_ok:
+        _clog_event(bot, "ivas", "error", number=num,
+                    reason="user send failed")
         return "+".join(delivered + ["retry-user"]) if delivered else "retry-user"
     return "+".join(delivered) or "group-only-retry-user"
 
@@ -1031,13 +1202,19 @@ async def _ivas_sync_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) ->
                     _wait = bot._ivas_note_429(exc.message)
                     bot._ivas_poll_state = f"429 wait {int(_wait)}s"
                     logger.warning("IVAS 429: honor Retry-After %ss", int(_wait))
+                    _clog_event(bot, "ivas", "error",
+                                reason="rate limited (429)")
                     wait_s = _wait
                 else:
                     logger.warning("IVAS sync error (%s): %s",
                                    exc.status_code, exc.message)
+                    _clog_event(bot, "ivas", "error",
+                                reason=f"HTTP {exc.status_code}")
                     wait_s = 20
             except Exception as exc:
                 logger.warning("IVAS sync unexpected error: %s", exc)
+                _clog_event(bot, "ivas", "error",
+                            reason=type(exc).__name__)
                 wait_s = 20
         elif _time.time() < blocked_until:
             wait_s = max(1.0, blocked_until - _time.time())
@@ -1095,6 +1272,12 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                         res = await bot.miahsms.live_console(since=since_id, limit=100)
                         succ_res = None
 
+                    if isinstance(succ_res, BaseException):
+                        _clog_event(bot, "miahsms", "error",
+                                    number=next(iter(num_to_req), ""),
+                                    reason=(f"HTTP {succ_res.status_code}"
+                                            if isinstance(succ_res, MiahSMSError)
+                                            else type(succ_res).__name__))
                     if isinstance(res, BaseException):
                         raise res
 
@@ -1131,6 +1314,14 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                             # success-otp-info poll re-presents it.
                             final_otp, msg_txt = _resolve_item_otp(item)
                             if not num or (not final_otp and not msg_txt):
+                                # Masked-only on a waiting user's number:
+                                # waiting event; retry via success-otp poll.
+                                if num and num in num_to_req:
+                                    _mid = _first_field(item, "id", "sms_id",
+                                                        "time", "created_at")
+                                    _clog_event(bot, "miahsms", "masked",
+                                                number=num,
+                                                key=f"ms:{num}:{_mid}")
                                 return
                             seen_key = f"ms_otp:{num}:{final_otp or msg_txt[:40]}"
                             if seen_key in seen_local:
@@ -1207,6 +1398,7 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                                 provider="miahsms",
                             )
 
+                            _ms_user_ok = []
                             async def _send_user() -> None:
                                 if owner_id is None:
                                     return
@@ -1217,6 +1409,7 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                                         user_text,
                                         reply_markup=user_otp_inline_keyboard(final_otp or u_otp, added_tk=user_earn),
                                     )
+                                    _ms_user_ok.append(True)
                                     if req_info:
                                         asyncio.create_task(
                                             asyncio.to_thread(db.update_mk_request_status, int(req_info["request_id"]), "success")
@@ -1241,6 +1434,15 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                                 await _deliver_user_first_then_group(
                                     _send_user(), _send_group(),
                                     semaphore=tg_sem)
+                            if owner_id is not None and _ms_user_ok:
+                                _clog_event(bot, "miahsms", "delivered",
+                                            number=num,
+                                            wait_s=_clog_wait_assignment(req_info),
+                                            key=f"ms:{seen_key}")
+                            elif owner_id is not None:
+                                _clog_event(bot, "miahsms", "error",
+                                            number=num,
+                                            reason="user send failed")
                             if owner_id is not None:
                                 user_earn = await bot.apply_lucky_code(owner_id, user_earn)
                                 await bot.notify_withdraw_unlocked(owner_id, user_earn)
@@ -1252,8 +1454,12 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                         asyncio.create_task(asyncio.to_thread(db.set_setting, "miahsms_last_id", str(since_id)))
             except MiahSMSError as exc:
                 logger.warning("MiahSMS console error (%s): %s", exc.status_code, exc.message)
+                _clog_event(bot, "miahsms", "error",
+                            reason=f"HTTP {exc.status_code}")
             except Exception as exc:
                 logger.exception("Unexpected MiahSMS console error: %s", exc)
+                _clog_event(bot, "miahsms", "error",
+                            reason=type(exc).__name__)
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=1.2)
@@ -1302,7 +1508,7 @@ async def _hot_post_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> 
 
 STEX_PENDING_POLL = 1.0      # seconds between STEX /success-otp checks while numbers wait
 STEX_CONSOLE_INTERVAL = 4.5  # STEX /console (group feed) pace, background only
-STEX_HTTP_TIMEOUT = 8.0      # a hung STEX request cannot stall code checks for 20s
+STEX_HTTP_TIMEOUT = 5.0      # parity with Voltx: hung request cannot stall checks
 VOLTX_PENDING_POLL = 1.0     # seconds between Voltx /success-otp checks while numbers wait
 VOLTX_CONSOLE_INTERVAL = 4.5 # Voltx /console (group feed) pace, background only
 VOLTX_HTTP_TIMEOUT = 5.0     # a hung Voltx request cannot stall code checks (was 20s)
@@ -1361,6 +1567,17 @@ async def _2oo9_console_loop(
         try:
             setattr(bot, f"_{provider_key}_last_success_otp_at", _time.time())
             setattr(bot, f"_{provider_key}_last_success_otp_result", result)
+        except Exception:
+            pass
+
+    def _clog(status: str, number: str = "", wait_s=None,
+              reason: str = "", key=None) -> None:
+        # 📜 Code Log event (admin API Control page, in-memory only).
+        try:
+            fn = getattr(bot, "_code_log_record", None)
+            if fn:
+                fn(provider_key, status, number=number, wait_s=wait_s,
+                   reason=reason, key=key)
         except Exception:
             pass
 
@@ -1428,16 +1645,25 @@ async def _2oo9_console_loop(
                     logger.warning("%s 429: pausing requests %.1fs (Retry-After)",
                                    provider_key, _ra)
             if isinstance(succ_res, BaseException):
+                _pend_num = str((provider_reqs[0] or {}).get("number") or "") \
+                    if provider_reqs else ""
                 if isinstance(succ_res, StexSMSError):
                     if succ_res.status_code >= 500:
                         had_timeout = True
                     logger.warning("%s /success-otp error (%s): %s",
                                    provider_key, succ_res.status_code, succ_res.message)
                     _diag(f"error {succ_res.status_code}")
+                    _msg = str(succ_res.message or "").lower()
+                    _clog("error", number=_pend_num,
+                          reason=("timeout" if "timeout" in _msg or "timed out" in _msg
+                                  else f"HTTP {succ_res.status_code}"))
                 else:
                     logger.exception("Unexpected %s /success-otp error: %s",
                                      provider_key, succ_res)
                     _diag("error")
+                    _clog("error", number=_pend_num,
+                          reason=("timeout" if "timeout" in type(succ_res).__name__.lower()
+                                  else type(succ_res).__name__))
             elif isinstance(succ_res, dict):
                 otps = _2oo9_items(succ_res, "otps")
                 if not otps and provider_reqs:
@@ -1451,12 +1677,13 @@ async def _2oo9_console_loop(
                             "keys=%s", provider_key, len(provider_reqs),
                             sorted(succ_res.keys()))
                     _diag("empty")
+                    _clog("empty", number=str(
+                        (provider_reqs[0] or {}).get("number") or ""))
                 elif otps:
                     _diag("ok")
 
                     async def _deliver_user(item: dict[str, Any]) -> None:
-                        raw_num = _first_field(item, "number", "full_number", "no_plus_number", "phone", "msisdn", "mobile")
-                        num = _digits_only(raw_num)
+                        num = _item_number(item)
                         # Full SMS (any field) wins over masked code field
                         # (000000); spaced code 046 060 -> copy 046060.
                         final_otp, msg_txt = _resolve_item_otp(item)
@@ -1468,14 +1695,16 @@ async def _2oo9_console_loop(
                             # Masked-only / message-only: no real code yet.
                             # Do NOT match, save or mark seen; retry next
                             # poll for the full SMS. Never deliver 000000.
-                            masked_since.setdefault(otp_id, _time.monotonic())
+                            if otp_id not in masked_since:
+                                masked_since[otp_id] = _time.monotonic()
+                                _clog("masked", number=num, key=otp_id)
                             _diag("masked-only")
                             log_key = f"masked:{otp_id}"
                             if log_key not in unmatched_logged:
                                 unmatched_logged.add(log_key)
                                 if len(unmatched_logged) > 500:
                                     unmatched_logged.clear()
-                                logger.warning("%s success-otp masked-only number ***%s keys=%s", provider_key, num[-4:], sorted(item.keys()))
+                                logger.warning("%s success-otp masked-only number ***%s keys=%s", provider_key, num[-4:], _item_key_paths(item))
                             return
                         req_info = _match_request(num, provider_reqs)
                         if not req_info:
@@ -1485,7 +1714,7 @@ async def _2oo9_console_loop(
                                 unmatched_logged.add(otp_id)
                                 if len(unmatched_logged) > 500:
                                     unmatched_logged.clear()
-                                logger.warning("%s success-otp unmatched number ***%s keys=%s", provider_key, num[-4:], sorted(item.keys()))
+                                logger.warning("%s success-otp unmatched number ***%s keys=%s", provider_key, num[-4:], _item_key_paths(item))
                             return
                         base_key = f"{provider_key}_u:{otp_id}"
                         if base_key in inflight:
@@ -1590,14 +1819,25 @@ async def _2oo9_console_loop(
                             await asyncio.to_thread(db.mark_sms_id_seen, base_key)
                             _waited = masked_since.pop(otp_id, None)
                             if _waited is not None:
+                                # Wait = first masked-only sighting ->
+                                # delivery (the provider-side delay).
+                                _wait_s = _time.monotonic() - _waited
                                 logger.info(
                                     "%s code delivered number ***%s delay=%.1fs "
                                     "(masked-only first, full SMS later)",
-                                    provider_key, num[-4:],
-                                    _time.monotonic() - _waited)
+                                    provider_key, num[-4:], _wait_s)
                             else:
+                                # No masked phase seen: wait = assignment
+                                # -> delivery, from the request record.
+                                try:
+                                    _wait_s = max(0.0, _time.time() - float(
+                                        req_info.get("created_at") or _time.time()))
+                                except Exception:
+                                    _wait_s = 0.0
                                 logger.info("%s code delivered number ***%s",
                                             provider_key, num[-4:])
+                            _clog("delivered", number=num, wait_s=_wait_s,
+                                  key=otp_id)
                             user_earn = await bot.apply_lucky_code(owner_id, user_earn)
                             await bot.notify_withdraw_unlocked(owner_id, user_earn)
                         finally:
@@ -2555,8 +2795,11 @@ async def _ivas_webhook_process(bot, event, data, body) -> None:
     async with _WEBHOOK_LOCK:
         try:
             await _ivas_webhook_process_inner(bot, event, data, body)
-        except Exception:
+        except Exception as exc:
             logger.exception("IVAS webhook processing failed (%s)", event)
+            _clog_event(bot, "ivas", "error",
+                        number=_ivas_event_number(data),
+                        reason=f"webhook {type(exc).__name__}")
 
 
 async def _ivas_webhook_process_inner(bot, event, data, body) -> None:

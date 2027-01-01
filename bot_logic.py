@@ -5058,6 +5058,126 @@ class TelegramBotHandler:
         API Control (configured + api_<prov>_number_enabled)."""
         return self._custom_api_on(prov) and self._provider_on(prov)
 
+
+    def _custom_gate_state(self, prov: str) -> str:
+        """Admin-only gate summary for one API (Custom + Number)."""
+        name = dict(self._CUSTOM_API_PROVIDERS).get(prov, prov)
+        if not self._provider_configured(prov):
+            return f"{name}: API key not set"
+        parts = []
+        if not self._custom_api_on(prov):
+            parts.append("OFF in Custom Number API")
+        if self.db.get_setting(f"api_{prov}_number_enabled", "on") == "off":
+            parts.append("Number OFF in API Control")
+        return f"{name}: " + (", ".join(parts) if parts else "ON")
+
+    def _custom_exact_custom_rows(self, raw_q: str) -> list[dict[str, Any]]:
+        raw = str(raw_q or "").strip().lstrip("+").upper()
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        def _bare(code: str) -> str:
+            return re.sub(r"^(MS|SX|VX|IV):", "", str(code)).upper()
+        return [r for r in self.db.list_custom_ranges()
+                if _bare(str(r["range_code"])) == raw
+                or _bare(str(r["range_code"])) == f"{digits}XXX"]
+
+    def _custom_unavailable_reason(self, raw_q: str,
+                                   allow_all: bool = False) -> str:
+        """Admin-only reason a typed Custom range gave no candidate.
+
+        Prime 2027-01-01: STEX website had numbers but Custom said
+        "That range is not available right now." with no reason, so
+        the cause (Custom API gate / Number OFF / exact-range lock /
+        Hide-Show OFF / not synced) could not be told apart. Users
+        still see only the plain message, no provider names.
+        """
+        raw = str(raw_q or "").strip().lstrip("+").upper()
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        gates = " · ".join(self._custom_gate_state(p)
+                            for p, _ in self._CUSTOM_API_PROVIDERS)
+        exact = self._custom_exact_custom_rows(raw_q)
+        if exact:
+            reasons = []
+            for r in exact:
+                prov = str(r.get("provider") or "auto").lower()
+                if prov == "auto":
+                    reasons.append(
+                        "Range is an Add Range (Auto) range; every API "
+                        "is gated OFF for Custom Number")
+                elif not self._custom_api_allowed(prov):
+                    name = dict(self._CUSTOM_API_PROVIDERS).get(prov, prov)
+                    reasons.append(
+                        f"Range is locked to {name} (Add Range), but "
+                        f"{self._custom_gate_state(prov)} — no other API "
+                        "is tried (strict lock)")
+                elif not allow_all and not int(r.get("enabled") or 0):
+                    reasons.append(
+                        "Range is an Add Range range but OFF in Hide/Show")
+            if reasons:
+                return "; ".join(dict.fromkeys(reasons)) + f"\n{gates}"
+        allowed = [p for p, _ in self._CUSTOM_API_PROVIDERS
+                   if self._custom_api_allowed(p)]
+        if not allowed:
+            return ("Every API is gated OFF for Custom Number "
+                    f"(Custom Number API / Number / key).\n{gates}")
+        if not allow_all:
+            # Known synced range exists but user cannot see it.
+            for row in self.db.get_dynamic_ranges():
+                if not row.get("is_active", 1):
+                    continue
+                rc = str(row.get("range_code") or "").strip()
+                row_digits = "".join(ch for ch in rc if ch.isdigit())
+                if row_digits and (row_digits == digits
+                                   or row_digits.startswith(digits)
+                                   or digits.startswith(row_digits)):
+                    if not self._range_visible(rc):
+                        return ("Range is synced but OFF in Hide/Show, "
+                                "so users cannot take it. Turn it ON in "
+                                f"Hide/Show.\n{gates}")
+        return ("No ON API has this range in synced ranges yet "
+                "(range sync was retried once). Check the typed range "
+                f"and 🔌 API Control → Sync.\n{gates}")
+
+    async def _custom_candidates_with_sync(
+            self, raw_q: str, user_id: int,
+            allow_all: bool = False) -> list[str]:
+        """Candidates; on zero, one bounded range sync + retry.
+
+        STEX/Voltx/MiahSMS ranges sync every 60s in their console
+        loops, so a range that just appeared on the website can be
+        missing here for up to a minute (longer if a sync failed).
+        One sync of the Custom-ON providers (8s cap, 60s cooldown
+        per user+range) before answering unavailable. Exact Add
+        Range locks are settings, not sync, so they skip the sync.
+        """
+        candidates = self._find_custom_range_candidates(
+            raw_q, allow_all=allow_all, custom_number=True)
+        if candidates or self._custom_exact_custom_rows(raw_q):
+            return candidates
+        digits = "".join(ch for ch in str(raw_q) if ch.isdigit())
+        now = time.monotonic()
+        cooldown = getattr(self, "_custom_sync_cooldown", None)
+        if cooldown is None:
+            cooldown = self._custom_sync_cooldown = {}
+        key = (int(user_id), digits)
+        if now - cooldown.get(key, -1e9) < 60.0:
+            return candidates
+        sync_fns = {"miahsms": self.sync_miahsms_ranges,
+                    "stex": self.sync_stex_ranges,
+                    "voltx": self.sync_voltx_ranges}
+        tasks = [sync_fns[p]() for p in sync_fns
+                 if self._custom_api_allowed(p)]
+        if not tasks:
+            return candidates
+        cooldown[key] = now
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=8.0)
+        except asyncio.TimeoutError:
+            logger.warning("[custom] range sync retry timeout %s", digits)
+        return self._find_custom_range_candidates(
+            raw_q, allow_all=allow_all, custom_number=True)
+
     def _custom_api_page(self) -> tuple[str, dict[str, Any]]:
         kb = []
         for prov, name in self._CUSTOM_API_PROVIDERS:
@@ -5298,6 +5418,100 @@ class TelegramBotHandler:
             return "🔴 No Key"
         return getattr(self, "_api_status", {}).get(prov, "🟢 Working")
 
+    # 📜 Code Log (Prime 2027-01-01, approved format): last code events
+    # per provider on the API Control page, so a late code's reason is
+    # visible without digging Live Log. In-memory ring buffer only --
+    # no DB write per poll (egress); resets on restart. Never stores a
+    # full code or full number (last 4 digits only).
+    def _code_log_record(self, prov, status, number="", wait_s=None,
+                         reason="", key=None):
+        try:
+            if prov not in ("mk", "ivas", "miahsms", "stex", "voltx"):
+                return
+            logs = getattr(self, "_code_log", None)
+            if logs is None:
+                logs = self._code_log = {}
+            entries = logs.setdefault(prov, [])
+            now = time.time()
+            digits = "".join(ch for ch in str(number or "") if ch.isdigit())
+            tail = digits[-4:] if digits else ""
+            reason = re.sub(r"\s+", " ", str(reason or "")).strip()[:40]
+            if key:
+                # One entry per code item (masked retries every ~1s must
+                # not flood the log); a later status for the same item
+                # is a separate, newer entry.
+                for e in entries:
+                    if e.get("key") == key and e.get("status") == status:
+                        return
+            elif status in ("error", "empty") and entries:
+                # Poll errors repeat every ~1-3s: keep one entry and
+                # refresh/move it while the same problem continues.
+                for i in range(len(entries) - 1, -1, -1):
+                    old = entries[i]
+                    if (old.get("status") == status
+                            and old.get("reason") == reason
+                            and now - float(old.get("at") or 0) < 120):
+                        entries.pop(i)
+                        old["at"] = now
+                        if tail:
+                            old["tail"] = tail
+                        entries.append(old)
+                        return
+            entries.append({
+                "at": now, "status": status, "tail": tail,
+                "wait_s": (max(0, int(round(wait_s)))
+                           if wait_s is not None else None),
+                "reason": reason, "key": key,
+            })
+            del entries[:-50]
+        except Exception:
+            pass
+
+    def _code_log_text(self, prov: str) -> str:
+        name = dict(self._APINUM_PROVIDERS).get(prov, prov)
+        entries = list((getattr(self, "_code_log", {}) or {}).get(prov) or [])
+        lines = [f"📜 <b>{html.escape(name)} Code Log</b>",
+                 "━━━━━━━━━━━━━━"]
+        if not entries:
+            lines.append("No code events yet.")
+        tz = datetime.timezone(datetime.timedelta(hours=6))
+        for e in reversed(entries[-10:]):
+            when = datetime.datetime.fromtimestamp(
+                float(e.get("at") or 0), tz).strftime("%I:%M:%S %p")
+            tail = f"***{e['tail']}" if e.get("tail") else "***----"
+            status = e.get("status")
+            if status == "delivered":
+                what = f"✅ Delivered · wait {int(e.get('wait_s') or 0)}s"
+            elif status == "masked":
+                what = "⏳ Masked-only, waiting for full SMS"
+            elif status == "waiting":
+                what = f"⏳ Waiting: {html.escape(e.get('reason') or 'code not ready yet')}"
+            elif status == "empty":
+                what = "⚠️ Empty answer"
+            else:
+                what = f"🔴 Error: {html.escape(e.get('reason') or 'unknown')}"
+            lines.append(f"{when} · {tail} · {what}")
+        return "\n".join(lines)
+
+    async def _send_code_log(self, chat_id, user_id, prov, message_id=None):
+        if prov not in ("mk", "ivas", "miahsms", "stex", "voltx"):
+            await self._send_apictl_list(chat_id, user_id,
+                                         message_id=message_id)
+            return
+        self._user_state.pop(user_id, None)
+        kb = [
+            [{"text": "🔄 Refresh",
+              "callback_data": f"apictl_codelog:{prov}",
+              "style": "primary"}],
+            [{"text": "🔙 Back",
+              "callback_data": f"apictl_detail:{prov}",
+              "style": "primary"},
+             {"text": "🏠 Main Menu", "callback_data": "back_to_menu",
+              "style": "danger"}],
+        ]
+        await self._show(chat_id, self._code_log_text(prov),
+                         {"inline_keyboard": kb}, message_id)
+
     async def _send_apictl_list(self, chat_id, user_id, message_id=None, note=""):
         self._user_state.pop(user_id, None)
         kb = []
@@ -5338,7 +5552,12 @@ class TelegramBotHandler:
                 f"Status: {self._api_status_label(prov)}")
         if note:
             text = note + "\n\n" + text
-        kb = [
+        # 📜 Code Log (Prime 2027-01-01): every API page, above
+        # Console/Number, so a late code on any API is visible here.
+        kb = [[{"text": "📜 Code Log",
+                "callback_data": f"apictl_codelog:{prov}",
+                "style": "primary"}]]
+        kb += [
             [{"text": "Console OFF" if con else "Console ON",
               "callback_data": f"apictl_toggle:{prov}:console",
               "style": "danger" if con else "success"},
@@ -5350,11 +5569,12 @@ class TelegramBotHandler:
             [{"text": "🔄 Check Status", "callback_data": f"apictl_check:{prov}",
               "style": "primary"}],
         ]
-        if prov == "voltx":
+        if prov in ("voltx", "stex"):
             # VoltxFast 2027-01-01 diagnostics (admin only, English):
-            # last /success-otp code check + what it found.
-            _chk = float(getattr(self, "_voltx_last_success_otp_at", 0) or 0)
-            _res = str(getattr(self, "_voltx_last_success_otp_result", "") or "")
+            # last /success-otp code check + what it found. STEX parity
+            # 2027-01-01: same loop records _stex_last_*; show it too.
+            _chk = float(getattr(self, f"_{prov}_last_success_otp_at", 0) or 0)
+            _res = str(getattr(self, f"_{prov}_last_success_otp_result", "") or "")
             _res_txt = {"ok": "✅ code found", "masked-only": "⏳ masked-only (waiting for full SMS)",
                         "empty": "⚠️ empty answer"}.get(
                             _res, f"🔴 {_res}" if _res else "not checked yet")
@@ -12903,12 +13123,20 @@ class TelegramBotHandler:
                         },
                     )
                     return
-                candidates = self._find_custom_range_candidates(
-                    raw_q, allow_all=is_admin, custom_number=True)
+                candidates = await self._custom_candidates_with_sync(
+                    raw_q, user_id, allow_all=is_admin)
                 if not candidates:
+                    _msg = "⚠️ That range is not available right now."
+                    if is_admin:
+                        _reason = self._custom_unavailable_reason(
+                            raw_q, allow_all=is_admin)
+                        logger.info("[custom] unavailable %s: %s",
+                                    raw_q, _reason.replace("\n", " | "))
+                        _msg += ("\n\n🔍 <b>Admin only:</b> "
+                                 + html.escape(_reason))
                     await self.send_message(
                         chat_id,
-                        "⚠️ That range is not available right now.",
+                        _msg,
                         reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                     )
                     self._user_state.pop(user_id, None)
@@ -15085,6 +15313,13 @@ class TelegramBotHandler:
                 await self._send_apictl_detail(chat_id, user_id,
                                                data.split(":", 1)[1],
                                                message_id=message_id)
+            elif data.startswith("apictl_codelog:"):
+                # Admin-gated by the apictl_ prefix above; Refresh is
+                # the same callback and edits the page in place.
+                await self.answer_callback(cb_id)
+                await self._send_code_log(chat_id, user_id,
+                                          data.split(":", 1)[1],
+                                          message_id=message_id)
             elif data.startswith("apictl_toggle:"):
                 parts = data.split(":")
                 prov = parts[1] if len(parts) > 1 else ""
@@ -20223,8 +20458,8 @@ class TelegramBotHandler:
         if not re.fullmatch(r"[0-9]{2,15}X{0,6}", raw):
             return {"numbers": [], "message": "Invalid range. Example: 2347XXX",
                     "timer_minutes": _NUMBER_TIMER_MINUTES}
-        candidates = self._find_custom_range_candidates(
-            raw, allow_all=self._is_admin(user_id), custom_number=True)
+        candidates = await self._custom_candidates_with_sync(
+            raw, user_id, allow_all=self._is_admin(user_id))
         if not candidates:
             return {"numbers": [], "message": "No number available for this range",
                     "timer_minutes": _NUMBER_TIMER_MINUTES}

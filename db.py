@@ -2939,7 +2939,7 @@ class BotDatabase:
         """Currently assigned (code-waiting) stocked numbers + owners."""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT number, assigned_to, range_name FROM numbers "
+                "SELECT number, assigned_to, range_name, assigned_at FROM numbers "
                 "WHERE status IN ('assigned', 'watching') "
                 "AND assigned_to IS NOT NULL "
                 "ORDER BY assigned_at DESC LIMIT ?", (int(limit),)).fetchall()
