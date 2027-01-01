@@ -1191,6 +1191,7 @@ def admin_panel_keyboard(
         {"text": "👑 Prime Hosters", "style": "primary"},
         {"text": "Restart Bot", "style": "danger"},
         {"text": "🔍 Number History", "style": "primary"},
+        {"text": "🔢 Custom Number API", "style": "primary"},
     ]
     if order:
         by_text = {b["text"]: b for b in buttons}
@@ -1280,6 +1281,7 @@ class TelegramBotHandler:
         self._hide: dict[int, dict] = {}
         self._svc_pick: dict[int, list] = {}
         self._cty_pick: dict[int, list] = {}
+        self._ivname_edit: dict[int, dict] = {}  # EditName pending input
         self._delrange: dict[int, list] = {}
         self._country_page: dict[int, int] = {}
         # API Number/Providers: shudhu missing key seed ON.
@@ -2392,6 +2394,22 @@ class TelegramBotHandler:
                         st["last"] + self._IVAS_MIN_GAP if st["last"] else 0.0,
                         (st["times"][0] + 60.0
                          if len(st["times"]) >= self._IVAS_BUDGET_PER_MIN else 0.0))
+                    _last_any = float(st.get("last_any") or 0.0)
+                    if kind == "stocke":
+                        # EditName instant card: event sync slots sit in
+                        # the 9s code cadence (3-5s after a code check,
+                        # or anytime when no code check ran for 12s), so
+                        # the next code check is never pushed back.
+                        _since_code = now - st["last"] if st["last"] else 1e9
+                        ready_at = max(
+                            st["blocked_until"],
+                            _last_any + 3.0 if _last_any else 0.0,
+                            (st["times"][0] + 60.0
+                             if len(st["times"]) >= self._IVAS_BUDGET_PER_MIN else 0.0))
+                        if not (_since_code <= 5.0 or _since_code >= 12.0):
+                            ready_at = max(ready_at, now + 0.5)
+                    elif _last_any:
+                        ready_at = max(ready_at, _last_any + 2.0)
                     used = len(st["times"])
                     if kind == "code":
                         reserve_ok = used < self._IVAS_BUDGET_PER_MIN
@@ -2404,7 +2422,7 @@ class TelegramBotHandler:
                     elif kind == "stockp":
                         reserve_ok = used < self._IVAS_BUDGET_PER_MIN
                         yield_ok = True
-                    elif kind == "stock":
+                    elif kind in ("stock", "stocke"):
                         reserve_ok = used < 7
                         yield_ok = st["code_waiting"] == 0
                     else:  # balance: lowest
@@ -2415,7 +2433,9 @@ class TelegramBotHandler:
                         st["stockp_since"] = started
                     if now >= ready_at and reserve_ok and yield_ok:
                         st["times"].append(now)
-                        st["last"] = now
+                        st["last_any"] = now
+                        if kind != "stocke":
+                            st["last"] = now
                         return True
                     wait = max(0.2, min(ready_at - now if ready_at > now else 0.5, 2.0))
                 if now + wait > deadline:
@@ -3310,7 +3330,9 @@ class TelegramBotHandler:
                     try:
                         res = await self.ivas_call(
                             "stockp" if (priority or getattr(
-                                self, "_ivas_sync_boost", False)) else "stock",
+                                self, "_ivas_sync_boost", False)) else (
+                                "stocke" if getattr(self, "_ivas_event_mode", False)
+                                else "stock"),
                             lambda page=page: self.ivas.get_numbers(
                                 page=page, per_page=100),
                             max_wait=300.0)
@@ -5012,13 +5034,107 @@ class TelegramBotHandler:
         kb["keyboard"] = rows
         return kb
 
-    def _custom_assign_codes(self, row: dict[str, Any]) -> list[str]:
-        """Provider onujayi assign code; Auto = ON API gula por por try."""
+    # -- Custom Number API ON/OFF (Prime 2027-01-01) -------------------
+    # Separate from API Control: this only gates the Custom Number
+    # typed-range flow. Get Number / Console are untouched. All five
+    # default ON; setting is synced (settings table -> Supabase).
+    _CUSTOM_API_PROVIDERS = (
+        ("mk", "MK Network"),
+        ("miahsms", "MiahSMS"),
+        ("stex", "STEX"),
+        ("voltx", "VoltxSMS"),
+        ("ivas", "IVAS"),
+    )
+    # Try order for Custom Number (live-traffic ranking still applies
+    # among the dynamic candidates of ON APIs).
+    _CUSTOM_API_ORDER = ("voltx", "stex", "miahsms", "mk", "ivas")
+
+    def _custom_api_on(self, prov: str) -> bool:
+        return self.db.get_setting(
+            f"custom_number_api_{prov}_enabled", "on") != "off"
+
+    def _custom_api_allowed(self, prov: str) -> bool:
+        """Custom Number may use this API: ON here AND Number ON in
+        API Control (configured + api_<prov>_number_enabled)."""
+        return self._custom_api_on(prov) and self._provider_on(prov)
+
+    def _custom_api_page(self) -> tuple[str, dict[str, Any]]:
+        kb = []
+        for prov, name in self._CUSTOM_API_PROVIDERS:
+            on = self._custom_api_on(prov)
+            kb.append([{
+                "text": f"{'🟢' if on else '🔴'} {name}: {'ON' if on else 'OFF'}",
+                "callback_data": f"customapi_toggle:{prov}",
+                "style": "success" if on else "danger",
+            }])
+        kb.append([
+            {"text": "🔙 Back", "callback_data": "customapi_back",
+             "style": "primary"},
+            {"text": "🏠 Main Menu", "callback_data": "back_to_menu",
+             "style": "danger"},
+        ])
+        text = ("🔢 <b>Custom Number API</b>\n"
+                "━━━━━━━━━━━━━━\n"
+                "Custom Number takes numbers only from ON APIs.")
+        return text, {"inline_keyboard": kb}
+
+    async def _send_custom_api_page(self, chat_id, user_id, message_id=None):
+        self._user_state.pop(user_id, None)
+        text, markup = self._custom_api_page()
+        await self._show(chat_id, text, markup, message_id)
+
+    def _custom_ivas_candidates(self, digits: str) -> list[str]:
+        """Typed Custom Number IVAS search (new, Prime 2027-01-01):
+        exact stocked ranges only, Hide/Show ON for at least one
+        service, matched by stocked-number prefix (or exact range-id
+        digits, 4+). IVAS OFF here / Number OFF -> no candidates."""
+        if not digits or not self._custom_api_allowed("ivas"):
+            return []
+        on_codes = self.db.get_enabled_service_range_codes()
+        if len(digits) >= 3:
+            prefix_ranges = set(self.db.pool_ranges_for_prefix(digits))
+        else:
+            prefix_ranges = {
+                str(r.get("range_name") or "")
+                for r in self.db.ivas_stock_rows()
+                if str(r.get("status") or "") == "available"
+                and str(r.get("number") or "").startswith(digits)}
+        scored: list[tuple[int, int, str]] = []
+        for r in self.db.list_all_ranges_stock():
+            avail = int(r.get("avail") or 0)
+            if avail <= 0:
+                continue
+            rn = str(r.get("range_name") or "")
+            if not rn or f"IV:{rn}" not in on_codes:
+                continue
+            exact_id = len(digits) >= 4 and self._range_digits(rn) == digits
+            if rn in prefix_ranges or exact_id:
+                scored.append((0 if rn in prefix_ranges else 1, -avail, rn))
+        scored.sort()
+        return [f"IV:{rn}" for _k, _a, rn in scored]
+
+    def _custom_assign_codes(self, row: dict[str, Any],
+                             custom_number: bool = False) -> list[str]:
+        """Provider onujayi assign code; Auto = ON API gula por por try.
+
+        custom_number=True (typed Custom Number only): a specific-API
+        range whose API is OFF in Custom Number API gives no code at
+        all (strict lock, no substitution); Auto tries only ON APIs
+        in Voltx -> STEX -> MiahSMS -> MK -> IVAS order. Get Number
+        (custom_number=False) is unchanged."""
         bare = str(row["range_code"])
         prov = str(row.get("provider") or "auto").lower()
         prefix = {"mk": "", "miahsms": "MS:", "stex": "SX:", "voltx": "VX:", "ivas": "IV:"}
         if prov in prefix:
+            if custom_number and not self._custom_api_allowed(prov):
+                return []
             return [prefix[prov] + bare]
+        if custom_number:
+            return [
+                prefix[p] + bare
+                for p in self._CUSTOM_API_ORDER
+                if self._custom_api_allowed(p)
+            ]
         return [
             prefix[p] + bare
             for p in ("mk", "miahsms", "stex", "voltx", "ivas")
@@ -5234,6 +5350,19 @@ class TelegramBotHandler:
             [{"text": "🔄 Check Status", "callback_data": f"apictl_check:{prov}",
               "style": "primary"}],
         ]
+        if prov == "voltx":
+            # VoltxFast 2027-01-01 diagnostics (admin only, English):
+            # last /success-otp code check + what it found.
+            _chk = float(getattr(self, "_voltx_last_success_otp_at", 0) or 0)
+            _res = str(getattr(self, "_voltx_last_success_otp_result", "") or "")
+            _res_txt = {"ok": "✅ code found", "masked-only": "⏳ masked-only (waiting for full SMS)",
+                        "empty": "⚠️ empty answer"}.get(
+                            _res, f"🔴 {_res}" if _res else "not checked yet")
+            _chk_txt = (datetime.datetime.fromtimestamp(
+                _chk, datetime.timezone(datetime.timedelta(hours=6))
+            ).strftime("%I:%M:%S %p") if _chk else "not yet")
+            text += (f"\n⚡ Code check: every 1s while a number waits"
+                     f"\n🕐 Last code check: {_chk_txt} · {_res_txt}")
         if prov == "mk":
             kb.append([{"text": f"🌐 MK Link: {self._mk_domain_label()}",
                         "callback_data": "api_mk_url", "style": "primary"}])
@@ -5412,6 +5541,56 @@ class TelegramBotHandler:
         return [svc for svc in self._all_services()
                 if self._range_visible(code, svc)]
 
+    # -- EditName (Prime 2026-12-28 17:56): per-range user button name --
+    # A renamed IVAS range is shown to users as its OWN button with
+    # exactly the admin's text (no auto ✿ / flag), and assigns only from
+    # that exact range. Unrenamed ranges stay merged in the country
+    # button exactly as before. Stored in synced setting
+    # "ivas_range_names" {range_name: name}; deleted when the range is
+    # removed at zero stock.
+    _IVNAME_KEY = "ivas_range_names"
+
+    def _ivname_all(self) -> dict:
+        try:
+            data = json.loads(self.db.get_setting(self._IVNAME_KEY, "{}") or "{}")
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): str(v) for k, v in data.items() if str(v or "")}
+
+    def _ivname_get(self, range_name: str) -> str:
+        return self._ivname_all().get(str(range_name or ""), "")
+
+    def _ivname_set(self, range_name: str, name) -> None:
+        data = self._ivname_all()
+        key = str(range_name or "")
+        if name:
+            data[key] = str(name)
+        else:
+            data.pop(key, None)
+        self.db.set_setting(self._IVNAME_KEY, json.dumps(data, ensure_ascii=False, sort_keys=True))
+        try:
+            self._hot_ranges_cache.clear()
+        except Exception:
+            pass
+
+    def _ivname_user_sees(self, range_name: str) -> str:
+        name = self._ivname_get(range_name)
+        if name:
+            return name
+        return f"{self._ivas_country_name(range_name)} ✿"
+
+    def _ivserial_get(self, range_name: str) -> list:
+        try:
+            return list(self.db.ivas_paste_serials().get(str(range_name or ""), []))
+        except Exception:
+            return []
+
+    def _ivserial_line(self, range_name: str) -> str:
+        n = len(self._ivserial_get(range_name))
+        return f"\n📋 Serial: <b>{n}</b> pasted numbers first" if n else ""
+
     def _ivnew_card(self, range_name: str, view: str = "card"):
         """Text + inline keyboard for one IVAS New Stock card view."""
         rid = self._ivnew_hash(range_name)
@@ -5452,19 +5631,58 @@ class TelegramBotHandler:
                     line += " (⚠️ service itself is OFF in Hide/Show)"
                 lines.append(line)
             text = ("✅ <b>Range ON</b>\n━━━━━━━━━━━━━━\n"
-                    f"🔢 Range: <b>{rng}</b> ({avail})\n" + "\n".join(lines))
-            kb = [[{"text": "➕ Add Another Service",
-                    "callback_data": f"ivnew:a:{rid}", "style": "success"},
-                   close]]
+                    f"🔢 Range: <b>{rng}</b> ({avail})\n" + "\n".join(lines)
+                    + f"\n👤 User sees: <b>{html.escape(self._ivname_user_sees(range_name))}</b>"
+                    + self._ivserial_line(range_name))
+            kb = [[{"text": "✏️ Edit Name", "callback_data": f"ivnew:e:{rid}",
+                    "style": "primary"},
+                   {"text": "➕ Add Another Service",
+                    "callback_data": f"ivnew:a:{rid}", "style": "success"}]]
+            _srow = [{"text": "📋 Paste Serial", "callback_data": f"ivnew:p:{rid}",
+                      "style": "primary"}]
+            if self._ivserial_get(range_name):
+                _srow.append({"text": "🗑 Clear Serial", "callback_data": f"ivnew:pc:{rid}",
+                              "style": "danger"})
+            kb.append(_srow)
+            if self._ivname_get(range_name):
+                kb.append([{"text": "↩️ Reset Name", "callback_data": f"ivnew:r:{rid}",
+                            "style": "primary"}, close])
+            else:
+                kb.append([close])
             return text, {"inline_keyboard": kb}
+        if view == "edit":
+            text = ("✏️ <b>Edit Name</b>\n━━━━━━━━━━━━━━\n"
+                    f"🔢 Range: <b>{rng}</b> ({avail})\n"
+                    f"👤 Users see now: <b>{html.escape(self._ivname_user_sees(range_name))}</b>\n\n"
+                    "Type the new button name exactly as users should see it "
+                    "(1–40 characters). Users will see this range as its own "
+                    "separate button with this name.")
+            return text, None
+        if view == "serial":
+            text = ("📋 <b>Paste Serial</b>\n━━━━━━━━━━━━━━\n"
+                    f"🔢 Range: <b>{rng}</b>\n"
+                    "Paste numbers from the IVAS website (one per line)")
+            n = len(self._ivserial_get(range_name))
+            if n:
+                text += (f"\n\n📋 Current serial: <b>{n}</b> numbers. "
+                         "A new paste replaces it.")
+            return text, None
         status = ("⚪ Status: <b>OFF</b> (users can't see it yet)" if not on else
                   "🟢 Status: <b>ON</b> for " + html.escape(", ".join(on)))
         text = ("📦 <b>IVAS New Stock Added</b>\n━━━━━━━━━━━━━━\n"
                 f"{flag} Country: <b>{html.escape(country)} ✿</b>\n"
                 f"🔢 Range: <b>{rng}</b>\n"
                 f"📦 Stock: <b>{avail}</b>\n" + status)
+        if self._ivname_get(range_name):
+            text += f"\n👤 User sees: <b>{html.escape(self._ivname_get(range_name))}</b>"
+        text += self._ivserial_line(range_name)
         kb = [[{"text": "➕ Add Service", "callback_data": f"ivnew:a:{rid}",
-                "style": "success"}, close]]
+                "style": "success"}, close],
+              [{"text": "📋 Paste Serial", "callback_data": f"ivnew:p:{rid}",
+                "style": "primary"}]]
+        if self._ivserial_get(range_name):
+            kb[1].append({"text": "🗑 Clear Serial", "callback_data": f"ivnew:pc:{rid}",
+                          "style": "danger"})
         return text, {"inline_keyboard": kb}
 
     def _ivnew_finished_text(self, range_name: str, flag: str = "🌍") -> str:
@@ -5522,6 +5740,16 @@ class TelegramBotHandler:
                                             json.dumps(sorted(keep)))
                 except Exception:
                     pass
+                try:
+                    if self._ivname_get(rng):
+                        self._ivname_set(rng, None)  # EditName: gone with the range
+                except Exception:
+                    pass
+                try:
+                    if self._ivserial_get(rng):
+                        self.db.set_ivas_paste_serial(rng, None)  # PasteSerial too
+                except Exception:
+                    pass
                 removed_ok.append(rng)
                 logger.info("ivas range removed %s (%s)", rng, res)
                 try:
@@ -5534,6 +5762,11 @@ class TelegramBotHandler:
                     logger.exception("ivas finished alert failed")
             # Known = live + any finished range not removed yet (empty-
             # fetch guard / partial fetch), so it is retried next time.
+            try:
+                # PasteSerial: numbers that left IVAS stock drop out.
+                await asyncio.to_thread(self.db.ivas_serial_prune)
+            except Exception:
+                logger.exception("ivas serial prune failed")
             new_known = set(live) | ((set(known) - set(live)) - set(removed_ok))
             if new_known != set(known):
                 self._ivnew_save_known(new_known)
@@ -5546,6 +5779,67 @@ class TelegramBotHandler:
             result["new"] = new
             result["removed"] = removed_ok
         return result
+
+    # -- EditName/instant card: IVAS webhook number.assigned/removed ->
+    # ONE debounced background stock sync (bursts coalesce), then the
+    # sync itself runs the range lifecycle (New Stock card / Finished).
+    # Uses the normal "stock" budget kind: leftover slots only, yields to
+    # pending code checks, inside 8/min; 429 honoured by ivas_call.
+    _IVAS_EVENT_DEBOUNCE = 15.0
+    _IVAS_EVENT_MIN_GAP = 30.0
+
+    def _ivas_event_sync_schedule(self, reason: str = "") -> bool:
+        """Returns True if a new debounced sync was scheduled."""
+        if not self.ivas.is_configured:
+            return False
+        task = getattr(self, "_ivas_event_task", None)
+        if task is not None and not task.done():
+            if getattr(self, "_ivas_event_syncing", False):
+                self._ivas_event_rerun = True
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        async def _run():
+            try:
+                while True:
+                    self._ivas_event_rerun = False
+                    wait = self._IVAS_EVENT_DEBOUNCE
+                    last = float(getattr(self, "_ivas_event_last_sync", 0) or 0)
+                    if last:
+                        wait = max(wait, last + self._IVAS_EVENT_MIN_GAP - time.time())
+                    await asyncio.sleep(max(0.0, wait))
+                    self._ivas_event_syncing = True
+                    try:
+                        # A sync already in flight may have fetched before
+                        # these numbers landed: let it finish, then fetch.
+                        _prev = getattr(self, "_ivas_sync_task_obj", None)
+                        if _prev is not None and not _prev.done():
+                            try:
+                                await asyncio.shield(_prev)
+                            except Exception:
+                                pass
+                        self._ivas_event_last_sync = time.time()
+                        self._ivas_event_mode = True
+                        try:
+                            await self.sync_ivas_numbers(priority=False)
+                        finally:
+                            self._ivas_event_mode = False
+                    except Exception:
+                        logger.exception("ivas event sync failed")
+                    finally:
+                        self._ivas_event_syncing = False
+                        self._ivas_event_count = int(getattr(self, "_ivas_event_count", 0) or 0) + 1
+                    if not getattr(self, "_ivas_event_rerun", False):
+                        break
+            except asyncio.CancelledError:
+                raise
+
+        self._ivas_event_task = loop.create_task(_run())
+        logger.info("ivas event sync scheduled (%s)", reason)
+        return True
 
     def _ivas_range_lifecycle_bg(self, allow_remove: bool = True,
                                  fetched: int | None = None) -> None:
@@ -5584,7 +5878,80 @@ class TelegramBotHandler:
                                                     "callback_data": "ivnew:close",
                                                     "style": "danger"}]]}, message_id)
             return
-        if op == "c":
+        _origin = parts[3] if len(parts) > 3 and op in ("e", "r", "eb", "p", "pb", "pc") else ""
+        if op in ("e", "eb", "r", "o", "p", "pb", "pc") and self._ivnew_live_stock().get(rng, 0) <= 0:
+            await self.answer_callback(cb_id, "⚠️ This range is no longer in stock.",
+                                       show_alert=True)
+            text, kb = self._ivnew_card(rng, "card")
+            await self._show(chat_id, text, kb, message_id)
+            return
+        if op == "p":
+            # 📋 Paste Serial prompt (edit in place, Back + 🏠 Main Menu).
+            await self.answer_callback(cb_id, "📋 Paste the numbers")
+            self._ivname_edit[user_id] = {"range": rng, "msg": int(message_id or 0),
+                                          "origin": "hide" if _origin == "h" else "card",
+                                          "kind": "serial"}
+            self._user_state[user_id] = "awaiting_ivas_serial"
+            text, _ = self._ivnew_card(rng, "serial")
+            await self._show(chat_id, text, self._ivserial_prompt_kb(rid, _origin == "h", rng), message_id)
+            return
+        if op in ("pb", "pc"):
+            if self._user_state.get(user_id) == "awaiting_ivas_serial":
+                self._user_state.pop(user_id, None)
+            self._ivname_edit.pop(user_id, None)
+            note = ""
+            if op == "pc":
+                self.db.set_ivas_paste_serial(rng, None)
+                await self.answer_callback(cb_id, "🗑 Serial cleared")
+                note = "🗑 Serial cleared — normal order again."
+            else:
+                await self.answer_callback(cb_id)
+            if _origin == "h":
+                await self._ivname_back_to_hide(chat_id, user_id, message_id, note)
+                return
+            text, kb = self._ivnew_card(rng, "on")
+            await self._show(chat_id, (note + "\n\n" + text) if note else text, kb, message_id)
+            return
+        if op == "e":
+            # ✏️ Edit Name: same message becomes the prompt (edit in place).
+            await self.answer_callback(cb_id, "✏️ Type the new name")
+            self._ivname_edit[user_id] = {"range": rng, "msg": int(message_id or 0),
+                                          "origin": "hide" if _origin == "h" else "card"}
+            self._user_state[user_id] = "awaiting_ivas_range_name"
+            text, _ = self._ivnew_card(rng, "edit")
+            back = {"text": "🔙 Back", "callback_data": f"ivnew:eb:{rid}" + (":h" if _origin == "h" else ""),
+                    "style": "primary"}
+            if _origin == "h":
+                kb = {"inline_keyboard": [[back, {"text": "🏠 Main Menu",
+                                                  "callback_data": "back_to_menu",
+                                                  "style": "danger"}]]}
+            else:
+                kb = {"inline_keyboard": [[back, {"text": "❌ Close",
+                                                  "callback_data": "ivnew:close",
+                                                  "style": "danger"}]]}
+            await self._show(chat_id, text, kb, message_id)
+            return
+        if op in ("eb", "r"):
+            if self._user_state.get(user_id) == "awaiting_ivas_range_name":
+                self._user_state.pop(user_id, None)
+            self._ivname_edit.pop(user_id, None)
+            note = ""
+            if op == "r":
+                self._ivname_set(rng, None)
+                await self.answer_callback(cb_id, "↩️ Name reset")
+                note = "↩️ Name reset — users see it in the country button again."
+            else:
+                await self.answer_callback(cb_id)
+            if _origin == "h":
+                await self._ivname_back_to_hide(chat_id, user_id, message_id, note)
+                return
+            text, kb = self._ivnew_card(rng, "on")
+            await self._show(chat_id, text, kb, message_id)
+            return
+        if op == "o":
+            await self.answer_callback(cb_id)
+            text, kb = self._ivnew_card(rng, "on")
+        elif op == "c":
             await self.answer_callback(cb_id)
             text, kb = self._ivnew_card(rng, "card")
         elif op == "a":
@@ -5614,6 +5981,110 @@ class TelegramBotHandler:
             await self.answer_callback(cb_id)
             text, kb = self._ivnew_card(rng, "card")
         await self._show(chat_id, text, kb, message_id)
+
+    def _ivserial_prompt_kb(self, rid, from_hide, rng=None):
+        h = ":h" if from_hide else ""
+        kb = [[{"text": "🔙 Back", "callback_data": f"ivnew:pb:{rid}{h}", "style": "primary"},
+               {"text": "🏠 Main Menu", "callback_data": "back_to_menu", "style": "danger"}]]
+        if rng and self._ivserial_get(rng):
+            kb.insert(0, [{"text": "🗑 Clear Serial", "callback_data": f"ivnew:pc:{rid}{h}",
+                           "style": "danger"}])
+        return {"inline_keyboard": kb}
+
+    async def _ivserial_text_input(self, chat_id, user_id, raw_text) -> None:
+        """Admin pasted numbers copied from the IVAS website."""
+        sess = self._ivname_edit.get(user_id) or {}
+        rng = sess.get("range")
+        msg = int(sess.get("msg") or 0) or None
+        if not rng:
+            self._user_state.pop(user_id, None)
+            return
+        rid = self._ivnew_hash(rng)
+        from_hide = sess.get("origin") == "hide"
+        if self._ivnew_live_stock().get(rng, 0) <= 0:
+            self._user_state.pop(user_id, None)
+            self._ivname_edit.pop(user_id, None)
+            text, kb = self._ivnew_card(rng, "card")
+            await self._show(chat_id, text, kb, msg)
+            return
+        tokens = [t for t in re.split(r"[\s,;]+", str(raw_text or "")) if t]
+        nums = ["".join(ch for ch in t if ch.isdigit()) for t in tokens]
+        nums = [n for n in nums if len(n) >= 7]
+        if not nums:
+            text, _ = self._ivnew_card(rng, "serial")
+            await self._show(chat_id, "⚠️ No numbers found. Paste the numbers "
+                             "(one per line).\n\n" + text,
+                             self._ivserial_prompt_kb(rid, from_hide, rng), msg)
+            return
+        keep, skipped = await asyncio.to_thread(self.db.ivas_serial_check, rng, nums)
+        self._user_state.pop(user_id, None)
+        self._ivname_edit.pop(user_id, None)
+        if keep:
+            self.db.set_ivas_paste_serial(rng, keep)
+        note = f"✅ Serial set: <b>{len(keep)}</b> numbers"
+        if not keep:
+            note = ("⚠️ Serial not changed: none of these numbers are in this "
+                    "range's stock.")
+        if skipped:
+            _why: dict = {}
+            for _n, _r in skipped:
+                _why[_r] = _why.get(_r, 0) + 1
+            note += f"\n⚠️ Skipped: <b>{len(skipped)}</b> (" + ", ".join(
+                f"{v} {k}" for k, v in _why.items()) + ")"
+            note += "\n" + "\n".join(f"• {html.escape(n)} — {html.escape(r)}"
+                                       for n, r in skipped[:5])
+            if len(skipped) > 5:
+                note += f"\n… +{len(skipped) - 5} more"
+        if from_hide:
+            await self._ivname_back_to_hide(chat_id, user_id, msg, note)
+            return
+        text, kb = self._ivnew_card(rng, "on")
+        await self._show(chat_id, note + "\n\n" + text, kb, msg)
+
+    async def _ivname_back_to_hide(self, chat_id, user_id, message_id, note=""):
+        svc = self._admin_hide_service.get(user_id) or "Facebook"
+        page = (self._hide.get(user_id) or {}).get("page", 0)
+        await self._send_hide_countries(chat_id, user_id, svc, page=page,
+                                        message_id=message_id, note=note,
+                                        panel="ivas", _auto=True)
+
+    async def _ivname_text_input(self, chat_id, user_id, raw_text) -> None:
+        """Admin typed a new user-button name for one IVAS range."""
+        sess = self._ivname_edit.get(user_id) or {}
+        rng = sess.get("range")
+        msg = int(sess.get("msg") or 0) or None
+        name = str(raw_text or "")
+        if not rng:
+            self._user_state.pop(user_id, None)
+            return
+        rid = self._ivnew_hash(rng)
+        if self._ivnew_live_stock().get(rng, 0) <= 0:
+            self._user_state.pop(user_id, None)
+            self._ivname_edit.pop(user_id, None)
+            text, kb = self._ivnew_card(rng, "card")
+            await self._show(chat_id, text, kb, msg)
+            return
+        if not self._valid_exact_label(name, 40):
+            back = {"text": "🔙 Back", "callback_data": f"ivnew:eb:{rid}"
+                    + (":h" if sess.get("origin") == "hide" else ""), "style": "primary"}
+            text, _ = self._ivnew_card(rng, "edit")
+            tail = ({"text": "🏠 Main Menu", "callback_data": "back_to_menu", "style": "danger"}
+                    if sess.get("origin") == "hide" else
+                    {"text": "❌ Close", "callback_data": "ivnew:close", "style": "danger"})
+            await self._show(
+                chat_id, "⚠️ Please type a valid name (1–40 characters, no "
+                "leading/trailing space, no line break). Emoji and symbols are OK.\n\n" + text,
+                {"inline_keyboard": [[back, tail]]}, msg)
+            return
+        self._user_state.pop(user_id, None)
+        self._ivname_edit.pop(user_id, None)
+        self._ivname_set(rng, name)
+        note = f"✅ Name saved — users now see: <b>{html.escape(name)}</b>"
+        if sess.get("origin") == "hide":
+            await self._ivname_back_to_hide(chat_id, user_id, msg, note)
+            return
+        text, kb = self._ivnew_card(rng, "on")
+        await self._show(chat_id, note + "\n\n" + text, kb, msg)
 
     def _ivas_stock_groups(self, include_empty=False):
         # Eki country-r sob range ek group e (Prime 2026-12-24):
@@ -9372,8 +9843,10 @@ class TelegramBotHandler:
                 country = self._ivas_country_name(rname)
                 flag, _ = format_country_with_flag(country, rname)
                 stock = int(r.get("avail") or 0)
+                _nm = self._ivname_get(rname)
                 items.append({
-                    "label": f"{flag} {country} ✿ • {rname} • Stock {stock}",
+                    "label": (f"👤 {_nm} • {rname} • Stock {stock}" if _nm else
+                              f"{flag} {country} ✿ • {rname} • Stock {stock}"),
                     "code": f"IV:{rname}", "codes": [f"IV:{rname}"],
                     "custom_id": None, "panel": "ivas",
                     "panel_name": "IVAS", "stock": stock,
@@ -9488,9 +9961,18 @@ class TelegramBotHandler:
                             "style": "success" if item.get("on") else "danger"}])
                 continue
             on = item_on(item)
-            kb.append([{"text": f"{'✅' if on else '🚫'} {label}"[:64],
-                        "callback_data": f"hide_cty:{i}",
-                        "style": "success" if on else "danger"}])
+            _row = [{"text": f"{'✅' if on else '🚫'} {label}"[:64],
+                     "callback_data": f"hide_cty:{i}",
+                     "style": "success" if on else "danger"}]
+            if panel == "ivas" and item.get("range_name"):
+                # EditName: rename this exact range's user button.
+                _row.append({"text": "✏️", "callback_data":
+                             f"ivnew:e:{self._ivnew_hash(item['range_name'])}:h",
+                             "style": "primary"})
+                _row.append({"text": "📋", "callback_data":
+                             f"ivnew:p:{self._ivnew_hash(item['range_name'])}:h",
+                             "style": "primary"})
+            kb.append(_row)
         if not panel_items:
             kb.append([{"text": "No country in this panel yet",
                         "callback_data": "noop", "style": "primary"}])
@@ -9522,6 +10004,10 @@ class TelegramBotHandler:
                 "Only this panel's countries are below.\n"
                 "✅ = ON, users can see it | 🚫 = OFF, hidden\n"
                 "Tap a country/range to turn it ON/OFF here:")
+        if panel == "ivas":
+            text += ("\n✏️ = rename that range's user button "
+                     "(it becomes its own button for users)."
+                     "\n📋 = paste a number serial for that range (optional).")
         if panel == "ivas":
             # Admin diagnostic: Get Number e IVAS country na ashle karon
             # ekhanei dekhabe (user kichui dekhbe na).
@@ -9741,8 +10227,22 @@ class TelegramBotHandler:
             ivas_stock = [r for r in self.db.list_all_ranges_stock()
                           if int(r.get("avail") or 0) > 0
                           and self._ivas_pool_range_on(str(r['range_name']), service_name)]
+        _ivnames = self._ivname_all() if ivas_stock else {}
+        _named_btns: list[dict] = []
         for r in ivas_stock or []:
             rname = str(r["range_name"])
+            _nm = _ivnames.get(rname)
+            if _nm:
+                # EditName: own button, text exactly as the admin typed,
+                # only this exact range (never merged, never fallback).
+                _named_btns.append({
+                    "text": _nm, "style": "primary",
+                    "key": f"ivn:{self._ivnew_hash(rname)}|IV:{rname}",
+                    "range": f"IV:{rname}", "ranges": [f"IV:{rname}"],
+                    "country": _nm, "hot": False,
+                    "stock": int(r.get("avail") or 0), "ivas": False,
+                    "ivname": True})
+                continue
             country = self._ivas_country_name(rname)
             flag, _ = format_country_with_flag(country, rname)
             add(country, flag, [f"IV:{rname}"], False, "primary",
@@ -9754,7 +10254,7 @@ class TelegramBotHandler:
             _b["ranges"].sort(key=lambda c: 0 if str(c).startswith("IV:") else 1)
             if _b["ranges"]:
                 _b["range"] = _b["ranges"][0]
-        btns = list(merged.values())
+        btns = list(merged.values()) + _named_btns
         # IVAS stocked country age: Sajano pagination (10/page) e
         # pichone pore Prime/user mone korto country show kore na.
         btns.sort(key=lambda b: 0 if any(
@@ -9774,7 +10274,8 @@ class TelegramBotHandler:
                 _base = b["text"].replace(" 🔥", "")
                 b["text"] = f"{_base} 🔥" if _ov else _base
                 b["style"] = "success" if _ov else "primary"
-            _price = self.db.get_service_country_price(service_name, b["country"].lower())
+            _price = (None if b.get("ivname") else
+                      self.db.get_service_country_price(service_name, b["country"].lower()))
             if _price is not None:
                 b["text"] = f"{b['text']} · {_price:g}৳"
         order = self._sajano_order_keys(service_name)
@@ -9791,6 +10292,8 @@ class TelegramBotHandler:
             btns = [b for _, b in sorted(enumerate(btns), key=_pos)]
         if not self._country_flag_on():
             for b in btns:
+                if b.get("ivname"):
+                    continue  # admin's exact name stays exactly as typed
                 b["text"] = self._strip_flag(b["text"])
         for b in btns:
             b["display"] = self._cty_display_text(service_name, b)
@@ -9852,7 +10355,8 @@ class TelegramBotHandler:
         if user_id is not None:
             self._cty_pick[user_id] = [
                 {"text": b["text"], "country": b.get("country"),
-                 "ranges": list(b.get("ranges") or [b.get("range")])}
+                 "ranges": list(b.get("ranges") or [b.get("range")]),
+                 "ivname": bool(b.get("ivname"))}
                 for b in btns]
         rows, _ = self._sajano_layout(btns, self._sajano_format(), page)
         return {"inline_keyboard": rows}
@@ -10629,10 +11133,23 @@ class TelegramBotHandler:
         # only currently-ON panel ranges are tried, in order, with no
         # other-country/provider substitution. Exact custom #id picks
         # keep their old single-range path below.
+        if self._service_visible(svc):
+            _named = [b for b in self._collect_country_buttons(svc)
+                      if b.get("ivname") and re.sub(r"\s*·\s*[0-9.]+৳$", "",
+                                                     str(b.get("text") or "")).strip() == text]
+            if len(_named) == 1:
+                self._user_state.pop(user_id, None)
+                self._user_number_count.pop(user_id, None)
+                await self._assign_and_reply(
+                    chat_id, user_id, range_name=_named[0]["ranges"][0], service_name=svc,
+                    changed=True, requested_count=req_count, fallback_ranges=[],
+                    edit_message_id=edit_message_id, _live_country=text)
+                return
         if "#" not in text and self._service_visible(svc):
             _want = self._country_base_name(text).lower()
             _btn = next((b for b in self._collect_country_buttons(svc)
-                         if str(b.get("country") or "").lower() == _want), None)
+                         if not b.get("ivname")
+                         and str(b.get("country") or "").lower() == _want), None)
             if _btn and _btn.get("ranges"):
                 _codes = list(_btn["ranges"])
                 self._user_state.pop(user_id, None)
@@ -10985,6 +11502,8 @@ class TelegramBotHandler:
                 "awaiting_user_balance",
                 "awaiting_user_lookup",
                 "awaiting_number_history",
+                "awaiting_ivas_range_name",
+                "awaiting_ivas_serial",
                 "awaiting_dm_target",
                 "awaiting_dm_text",
                 "awaiting_delete_range",
@@ -11120,6 +11639,28 @@ class TelegramBotHandler:
 
         # Multi-step state handling
         state = self._user_state.get(user_id)
+        if state == "awaiting_ivas_serial":
+            if not is_admin:
+                self._user_state.pop(user_id, None)
+            elif text in self._admin_button_texts() or text in (
+                    "Admin Panel", "⚙️ Admin Panel", "🏠 Main Menu", "Main Menu",
+                    "Back to Menu") or _GET_NUMBER_PATTERN.match(text):
+                self._user_state.pop(user_id, None)
+                self._ivname_edit.pop(user_id, None)
+            else:
+                await self._ivserial_text_input(chat_id, user_id, raw_text)
+                return
+        if state == "awaiting_ivas_range_name":
+            if not is_admin:
+                self._user_state.pop(user_id, None)
+            elif text in self._admin_button_texts() or text in (
+                    "Admin Panel", "⚙️ Admin Panel", "🏠 Main Menu", "Main Menu",
+                    "Back to Menu") or _GET_NUMBER_PATTERN.match(text):
+                self._user_state.pop(user_id, None)  # menu button breaks out
+                self._ivname_edit.pop(user_id, None)
+            else:
+                await self._ivname_text_input(chat_id, user_id, raw_text)
+                return
         if state == "awaiting_numbers" and is_admin:
             self._user_state.pop(user_id, None)
             await self._process_bulk_add(chat_id, text, reply_markup=self._admin_kb())
@@ -12362,7 +12903,8 @@ class TelegramBotHandler:
                         },
                     )
                     return
-                candidates = self._find_custom_range_candidates(raw_q, allow_all=is_admin)
+                candidates = self._find_custom_range_candidates(
+                    raw_q, allow_all=is_admin, custom_number=True)
                 if not candidates:
                     await self.send_message(
                         chat_id,
@@ -12372,6 +12914,11 @@ class TelegramBotHandler:
                     self._user_state.pop(user_id, None)
                     return
                 self._user_state.pop(user_id, None)
+                _fb = list(candidates[1:4])
+                # IVAS is tried last, but must stay reachable even when
+                # many dynamic ranges matched the prefix.
+                _fb += [c for c in candidates[4:]
+                        if c.startswith("IV:") and c not in _fb][:2]
                 await self._assign_and_reply(
                     chat_id,
                     user_id,
@@ -12380,7 +12927,7 @@ class TelegramBotHandler:
                     service_name="All Platforms",
                     changed=True,
                     requested_count=req_count,
-                    fallback_ranges=candidates[1:4],
+                    fallback_ranges=_fb,
                     _live_country=raw_q,
                 )
                 return
@@ -13014,6 +13561,14 @@ class TelegramBotHandler:
             await self._send_apictl_list(chat_id, user_id)
             return
 
+        if text in ("🔢 Custom Number API", "Custom Number API"):
+            if not is_admin:
+                await self.send_message(chat_id, "⛔ Admin only.",
+                                        reply_markup=self._user_menu_keyboard(user_id, is_admin=False))
+                return
+            await self._send_custom_api_page(chat_id, user_id)
+            return
+
         if text in ("🔘 Manage Buttons", "Manage Buttons") and is_admin:
             await self._send_manage_buttons(chat_id, user_id)
             return
@@ -13277,7 +13832,7 @@ class TelegramBotHandler:
                      "api_providers_back", "api_back_admin", "wm_", "wd_",
                      "hide_", "switch", "lucky_", "delrange", "railway_", "botupdate_",
                      "apictl_", "notice_", "adminsaj_", "rate_", "stats_",
-                     "ticket_", "ulist_", "banned_", "pwithdraw_", "hot_", "ivasbal_", "panelbal", "ivas_block", "ivas_cache_clear", "ivas_group_test", "ivas_stock", "nh:", "ivnew:")
+                     "ticket_", "ulist_", "banned_", "pwithdraw_", "hot_", "ivasbal_", "panelbal", "ivas_block", "ivas_cache_clear", "ivas_group_test", "ivas_stock", "nh:", "ivnew:", "customapi_")
         if data.startswith(_ADMIN_CB) and not self._is_admin(user_id):
             await self.answer_callback(cb_id, "⚠️ Admin only.", show_alert=True)
             return
@@ -13336,6 +13891,24 @@ class TelegramBotHandler:
             _pick_text = _pick["text"] if isinstance(_pick, dict) else _pick
             await self.answer_callback(cb_id, _pick_text.replace(" 🔥", "")[:60])
             svc = self._user_service.get(user_id) or "All Platforms"
+            if isinstance(_pick, dict) and _pick.get("ivname"):
+                # EditName: renamed IVAS range = its own exact range only.
+                _code = (_pick.get("ranges") or [""])[0]
+                _live_btn = next((b for b in self._collect_country_buttons(svc)
+                                  if b.get("ivname") and (b.get("ranges") or [""])[0] == _code), None)
+                if not _live_btn or not self._service_visible(svc):
+                    await self._send_country_list(
+                        chat_id, user_id, svc, page=0,
+                        message_id=int(message_id) if message_id else None)
+                    return
+                self._user_state.pop(user_id, None)
+                _req = self._effective_count(self._user_number_count.pop(user_id, None))
+                await self._assign_and_reply(
+                    chat_id, user_id, range_name=_code, service_name=svc,
+                    changed=True, requested_count=_req, fallback_ranges=[],
+                    edit_message_id=int(message_id) if message_id else None,
+                    _live_country=_pick_text)
+                return
             await self._handle_country_choice(
                 chat_id, user_id, svc, _pick_text, self._is_admin(user_id),
                 edit_message_id=int(message_id) if message_id else None)
@@ -14254,7 +14827,7 @@ class TelegramBotHandler:
                                         reply_markup=kb)
             return
 
-        if data.startswith(("wm_", "apictl_", "notice_", "adminsaj_",
+        if data.startswith(("wm_", "apictl_", "customapi_", "notice_", "adminsaj_",
                             "switch_detail:", "switch_toggle:", "switch_list",
                             "rate_", "stats_", "ticket_", "ulist_", "banned_",
                             "pwithdraw_", "hot_", "ivasbal_", "panelbal", "ivas_block", "ivas_cache_clear", "ivas_group_test", "ivas_stock")) and self._is_admin(user_id):
@@ -14477,6 +15050,25 @@ class TelegramBotHandler:
                 await self._send_wm_delete_confirm(
                     chat_id, user_id, int(idx) if idx.isdigit() else -1,
                     message_id=message_id)
+            # ---- Custom Number API ON/OFF (Prime 2027-01-01) ----
+            elif data == "customapi_back":
+                await self.answer_callback(cb_id)
+                self._user_state.pop(user_id, None)
+                await self.send_message(chat_id, self._admin_panel_text(),
+                                        reply_markup=self._admin_kb())
+            elif data.startswith("customapi_toggle:"):
+                prov = data.split(":", 1)[1]
+                names = dict(self._CUSTOM_API_PROVIDERS)
+                if prov in names:
+                    new_val = "off" if self._custom_api_on(prov) else "on"
+                    self.db.set_setting(
+                        f"custom_number_api_{prov}_enabled", new_val)
+                    await self.answer_callback(
+                        cb_id, f"{names[prov]}: {new_val.upper()}")
+                else:
+                    await self.answer_callback(cb_id)
+                await self._send_custom_api_page(
+                    chat_id, user_id, message_id=message_id)
             # ---- 7 API Control ----
             elif data in ("apictl_list", "apictl_back"):
                 await self.answer_callback(cb_id)
@@ -16969,6 +17561,72 @@ class TelegramBotHandler:
             return ""
         return str(raw_rng or "").strip().upper()
 
+    @staticmethod
+    def _mk_assign_stop_variants(err: Any) -> bool:
+        """True when trying another range form could take a second MK
+        number: 5xx / timeout / network errors may happen AFTER MK
+        allocated. 4xx (range form rejected, out of stock) and 429
+        (explicitly not allocated) are safe to move on from."""
+        status = getattr(err, "status_code", None)
+        return bool(status and int(status) >= 500)
+
+    async def _mk_assign_number(self, rng: str) -> dict[str, Any]:
+        """One MK assign attempt: POST /getnum/number {"range": rng}
+        (same endpoint/body as mk_client.get_number; mk_client.py is
+        not in the update zip, so the hardening lives here).
+
+        Prime 2027-01-01: MK returned HTTP 500 with a non-JSON body and
+        the admin card showed the raw JSON parse error ("Expecting
+        value: line 1 column 1"). Now the real HTTP status + first part
+        of the body (truncated, key-redacted) reach the admin card.
+        No retry on 5xx/timeout: MK may already have allocated a
+        number before failing, and a blind retry could take two."""
+        mk = self.mk
+        if not mk.is_configured:
+            raise MKNetworkError(401, "MK_API_KEY is not configured in .env")
+
+        def _snippet(text: str) -> str:
+            out = re.sub(r"\s+", " ", str(text or "")).strip()
+            if mk.api_key:
+                out = out.replace(mk.api_key, "***")
+            out = re.sub(r"\b[A-Za-z0-9_\-]{32,}\b", "***", out)
+            return out[:200]
+
+        try:
+            resp = await mk.client.request(
+                "POST", f"{mk.base_url}/getnum/number",
+                headers=mk._headers(), json={"range": str(rng).strip()},
+                timeout=15.0)
+        except httpx.TimeoutException as exc:
+            raise MKNetworkError(
+                503, "MK assign timed out (no answer in 15s). A number "
+                     "may already be taken on MK side, so the bot did "
+                     "not retry (double number risk).") from exc
+        except httpx.HTTPError as exc:
+            raise MKNetworkError(
+                503, f"MK assign network error ({type(exc).__name__}). "
+                     "Bot did not retry (double number risk).") from exc
+        body = resp.text or ""
+        try:
+            payload = resp.json() if resp.content else {}
+        except ValueError:
+            raise MKNetworkError(
+                resp.status_code,
+                f"MK returned HTTP {resp.status_code} with a non-JSON "
+                f"answer: {_snippet(body) or '(empty body)'}")
+        if resp.status_code >= 400:
+            msg = ""
+            if isinstance(payload, dict):
+                msg = str(payload.get("message") or payload.get("error") or "")
+            raise MKNetworkError(
+                resp.status_code,
+                f"MK returned HTTP {resp.status_code}: "
+                f"{_snippet(msg or body) or 'no details from MK'}")
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            return data if isinstance(data, dict) else payload
+        return {}
+
     def _assign_fail_text(self, *, is_admin: bool, prov: str, svc: Any,
                           country: Any, range_code: Any, err: Any = None) -> str:
         """Admin: exact provider reason + selection. User: plain English."""
@@ -17000,7 +17658,11 @@ class TelegramBotHandler:
             f"🔢 Range: <code>{html.escape(str(range_code or '-'))}</code>\n"
             f"❌ Provider: <code>{html.escape(code_line)}</code>\n"
             f"💬 Reason: {html.escape(msg)}\n"
-            "━━━━━━━━━━━━━━\n"
+            + ("ℹ️ MK side error mone hocche (range stock sesh / MK "
+               "server problem). Double number neya rodh korte bot "
+               "retry kore ni.\n"
+               if prov == "mk" and status and int(status) >= 500 else "")
+            + "━━━━━━━━━━━━━━\n"
             "Panel e number thakle ei card er screenshot dao."
         )
 
@@ -17809,8 +18471,34 @@ class TelegramBotHandler:
                 forced_provider = "ivas"
                 range_name = range_name[3:]
 
+        # Custom Number API gate at the action itself (Prime
+        # 2027-01-01): an API OFF there never supplies a Custom
+        # Number, even via a stale candidate/fallback or Change on
+        # an All-Platforms (Custom) assignment. Get Number untouched.
+        _via_now = NH_VIA.get()
+        _is_custom_assign = (
+            _via_now == "Custom Number"
+            or (_via_now == "Change" and svc == "All Platforms"))
         # API Number: shudhu ON API thekei number jabe (1ta ON thakle shudhu shetai)
         _prov_key = forced_provider or "mk"
+        if range_name and _is_custom_assign \
+                and not self._custom_api_on(_prov_key):
+            if fallback_ranges:
+                await self._assign_and_reply(
+                    chat_id, user_id, range_name=fallback_ranges[0],
+                    service_name=service_name, changed=changed,
+                    edit_message_id=edit_message_id,
+                    requested_count=requested_count,
+                    fallback_ranges=fallback_ranges[1:],
+                    _is_fallback=True, _live_ctx=_live_ctx)
+            else:
+                await self._send_assign_fail(
+                    chat_id, user_id, prov=_prov_key, svc=svc,
+                    country=(_live_ctx or {}).get("country") or range_name,
+                    range_code=range_name,
+                    err="This API is OFF for Custom Number",
+                    edit_message_id=edit_message_id)
+            return
         # Locked range: only its API. Service-only: first ON API may serve.
         if range_name and not self._provider_on(_prov_key):
             if fallback_ranges:
@@ -17894,8 +18582,11 @@ class TelegramBotHandler:
                 async with self._mk_reserve_sem:
                     for attempt in range(2):
                         try:
-                            return await self.mk.get_number(rng)
+                            return await self._mk_assign_number(rng)
                         except MKNetworkError as exc:
+                            # 429 = MK explicitly took nothing; one
+                            # short-backoff retry is safe. 5xx/timeout
+                            # is never retried (double number risk).
                             if exc.status_code == 429 and attempt == 0:
                                 await asyncio.sleep(0.6)
                                 continue
@@ -17916,6 +18607,10 @@ class TelegramBotHandler:
                 success_items = [r for r in batch_results if isinstance(r, dict)]
                 if success_items:
                     target_range = _var
+                    break
+                # 5xx/timeout: MK may already have allocated; trying
+                # the next range form could take another number.
+                if any(self._mk_assign_stop_variants(r) for r in batch_results):
                     break
             if not success_items:
                 if await _try_fallback(loading_msg_id):
@@ -18267,19 +18962,42 @@ class TelegramBotHandler:
             # covers every same-country IVAS range (955, 999...) --
             # all its numbers live under the one country name, so a
             # multi request draws from the whole merged pool.
-            if _pool_names and not _digit_pattern:
-                _cty0 = self._ivas_country_name(_pool_names[0]).lower()
+            # EditName (Prime 2026-12-28): a renamed range is its own
+            # button -> exact range only; merged country never draws
+            # from a renamed range.
+            _ivn = self._ivname_all()
+            _rq = str(range_name or "")
+            _rq = _rq[3:] if _rq.upper().startswith("IV:") else _rq
+            if _rq in _pool_names:
+                # exact requested range first (a same-label sibling such
+                # as 2250/2251 must never take its place)
+                _pool_names = [_rq] + [_pn for _pn in _pool_names if _pn != _rq]
+            if _pool_names and not _digit_pattern and _pool_names[0] in _ivn:
+                _pool_names = [_pool_names[0]]
+            elif _pool_names and not _digit_pattern and _is_custom_assign:
+                # Custom Number exact range lock: never expand to a
+                # same-country sibling range.
+                _pool_names = [_pool_names[0]]
+            elif _pool_names and not _digit_pattern:
+                _pool_names = [_pn for _pn in _pool_names if _pn not in _ivn]
+                _cty0 = (self._ivas_country_name(_pool_names[0]).lower()
+                         if _pool_names else "")
                 if _cty0 and _cty0 != "unknown":
                     for _r in self.db.list_all_ranges_stock():
                         _rn = str(_r.get("range_name") or "")
                         if (int(_r.get("avail") or 0) > 0 and _rn
                                 and _rn not in _pool_names
+                                and _rn not in _ivn
                                 and self._ivas_country_name(_rn).lower() == _cty0):
                             _pool_names.append(_rn)
             # Hide/Show IVAS ON only (Prime 2026-12-24): OFF IVAS
             # range never assigns, even in a merged country button.
-            _pool_names = [_pn for _pn in _pool_names
-                           if self._ivas_pool_range_on(_pn, svc, range_name)]
+            _custom_on_codes = (self.db.get_enabled_service_range_codes()
+                                if _is_custom_assign else set())
+            _pool_names = [
+                _pn for _pn in _pool_names
+                if self._ivas_pool_range_on(_pn, svc, range_name)
+                or f"IV:{_pn}" in _custom_on_codes]
             _ivas_stock_before = sum(
                 int(_r.get("avail") or 0) for _r in self.db.list_all_ranges_stock()
                 if str(_r.get("range_name") or "") in _pool_names)
@@ -18589,13 +19307,20 @@ class TelegramBotHandler:
         buttons.append([{"text": "⬅️ Back", "callback_data": f"radar_svc:{svc_name[:48]}", "style": "danger"}])
         return "\n".join(lines), {"inline_keyboard": buttons}
 
-    def _find_custom_range_candidates(self, raw_input: str, allow_all: bool = False) -> list[str]:
+    def _find_custom_range_candidates(self, raw_input: str, allow_all: bool = False,
+                                      custom_number: bool = False) -> list[str]:
         """Custom/Mini typed range with strict API+range lock.
 
         Exact admin-added custom range: only its selected API (Auto = ON
         APIs, same range). Exact synced range: only panel(s) that actually
         have it. Invented cross-panel fallbacks only when no exact known
         range exists. Duplicate custom ranges stay independent codes.
+
+        custom_number=True (typed Custom Number, Prime 2027-01-01):
+        APIs OFF in Admin Panel -> Custom Number API are excluded from
+        candidates and fallbacks entirely, and IVAS stocked ranges
+        (Hide/Show ON) are searched last. Live Radar keeps the old
+        behaviour (custom_number=False).
         """
         raw = raw_input.strip().lstrip("+").upper()
         digits = "".join(ch for ch in raw if ch.isdigit())
@@ -18611,7 +19336,8 @@ class TelegramBotHandler:
             for r in exact_custom:
                 if not allow_all and not int(r.get("enabled") or 0):
                     continue
-                for code in self._custom_assign_codes(r):
+                for code in self._custom_assign_codes(
+                        r, custom_number=custom_number):
                     if code not in out:
                         out.append(code)
             return out
@@ -18642,6 +19368,8 @@ class TelegramBotHandler:
             else:
                 if not self._is_mk_enabled(): continue
                 prov_key, bare = "mk", rc
+            if custom_number and not self._custom_api_on(prov_key):
+                continue
             row_digits = "".join(ch for ch in bare if ch.isdigit())
             if not row_digits:
                 continue
@@ -18657,18 +19385,30 @@ class TelegramBotHandler:
                 scored.append((live_rank, pri, 2, is_exc, -len(row_digits), rc))
         scored.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
         candidates = [item[5] for item in scored if allow_all or self._range_visible(item[5])]
+        # IVAS stocked ranges are a real source (not invented), tried
+        # last in the Custom Number order.
+        ivas_cands = (self._custom_ivas_candidates(digits)
+                      if custom_number else [])
         if exact_known:
+            for code in ivas_cands:
+                if code not in candidates:
+                    candidates.append(code)
             return candidates  # known source panel only; no invented cross-API
         rng_val = raw if raw.endswith("X") else f"{digits}XXX"
         fallbacks: list[tuple[int, str]] = []
-        if self._is_voltx_enabled(): fallbacks.append((-live_prov_hits.get("voltx", 0), f"VX:{rng_val}"))
-        if self._is_stex_enabled(): fallbacks.append((-live_prov_hits.get("stex", 0), f"SX:{rng_val}"))
-        if self._is_miahsms_enabled(): fallbacks.append((-live_prov_hits.get("miahsms", 0), f"MS:{rng_val}"))
-        if self._is_mk_enabled(): fallbacks.append((-live_prov_hits.get("mk", 0), digits))
+        def _fb_ok(prov: str) -> bool:
+            return not custom_number or self._custom_api_on(prov)
+        if self._is_voltx_enabled() and _fb_ok("voltx"): fallbacks.append((-live_prov_hits.get("voltx", 0), f"VX:{rng_val}"))
+        if self._is_stex_enabled() and _fb_ok("stex"): fallbacks.append((-live_prov_hits.get("stex", 0), f"SX:{rng_val}"))
+        if self._is_miahsms_enabled() and _fb_ok("miahsms"): fallbacks.append((-live_prov_hits.get("miahsms", 0), f"MS:{rng_val}"))
+        if self._is_mk_enabled() and _fb_ok("mk"): fallbacks.append((-live_prov_hits.get("mk", 0), digits))
         fallbacks.sort(key=lambda x: x[0])
         for _, fb in fallbacks:
             if fb not in candidates and (allow_all or self._range_visible(fb)):
                 candidates.append(fb)
+        for code in ivas_cands:
+            if code not in candidates:
+                candidates.append(code)
         return candidates
 
     async def _send_live_traffic(
@@ -19483,12 +20223,14 @@ class TelegramBotHandler:
         if not re.fullmatch(r"[0-9]{2,15}X{0,6}", raw):
             return {"numbers": [], "message": "Invalid range. Example: 2347XXX",
                     "timer_minutes": _NUMBER_TIMER_MINUTES}
-        candidates = self._find_custom_range_candidates(raw, allow_all=self._is_admin(user_id))
+        candidates = self._find_custom_range_candidates(
+            raw, allow_all=self._is_admin(user_id), custom_number=True)
         if not candidates:
             return {"numbers": [], "message": "No number available for this range",
                     "timer_minutes": _NUMBER_TIMER_MINUTES}
         out = await self._mini_capture_run(user_id, lambda: self._assign_and_reply(
-            user_id, user_id, range_name=candidates[0], service_name="All Platforms",
+            user_id, user_id, _via="Custom Number",
+            range_name=candidates[0], service_name="All Platforms",
             changed=True, requested_count=max(1, min(15, int(count or 1))),
             fallback_ranges=candidates[1:]))
         out["service"] = "Custom Number"

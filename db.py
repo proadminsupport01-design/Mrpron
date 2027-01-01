@@ -2767,6 +2767,112 @@ class BotDatabase:
             )
             return {"number": row["number"], "range_name": row["range_name"], "assigned_at": now}
 
+    # -- PasteSerial (Prime 2026-12-28, optional per IVAS range) -------
+    # settings["ivas_paste_serial"] = {range_name: [digits, ...]} (synced
+    # setting -> Supabase diff sync). Within that range the pasted
+    # numbers go first in pasted order, then the rest in the normal
+    # API order. Range selection is unchanged: only the order inside
+    # a range's own slots is rearranged.
+    _SERIAL_KEY = "ivas_paste_serial"
+
+    def ivas_paste_serials(self) -> dict:
+        try:
+            data = json.loads(self.get_setting(self._SERIAL_KEY, "{}") or "{}")
+        except (ValueError, TypeError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): [str(x) for x in v] for k, v in data.items()
+                if isinstance(v, list) and v}
+
+    def set_ivas_paste_serial(self, range_name, numbers) -> None:
+        data = self.ivas_paste_serials()
+        key = str(range_name or "")
+        if numbers:
+            data[key] = [self._digits(n) for n in numbers if self._digits(n)]
+        else:
+            data.pop(key, None)
+        self.set_setting(self._SERIAL_KEY, json.dumps(data, sort_keys=True))
+
+    def ivas_serial_check(self, range_name, numbers):
+        """Validate pasted numbers against this range's stock.
+        Returns (keep_in_order, skipped_list[(number, reason)])."""
+        keep, skipped, seen = [], [], set()
+        with self._connect() as conn:
+            for raw in numbers:
+                d = self._digits(raw)
+                if len(d) < 7 or d in seen:
+                    if d in seen:
+                        skipped.append((d, "duplicate"))
+                    continue
+                seen.add(d)
+                r = conn.execute(
+                    "SELECT range_name, status, COALESCE(has_received_sms,0) AS h "
+                    "FROM numbers WHERE number = ?", (d,)).fetchone()
+                if r is None:
+                    skipped.append((d, "not in your IVAS account"))
+                elif str(r["range_name"] or "").lower() != str(range_name).lower():
+                    skipped.append((d, "other range"))
+                elif str(r["status"]) != "available" or int(r["h"] or 0):
+                    skipped.append((d, {"assigned": "already taken", "watching": "already taken",
+                                        "used": "used", "blocked": "blocked"}.get(
+                                            str(r["status"]), "not in stock")))
+                else:
+                    keep.append(d)
+        return keep, skipped
+
+    def ivas_serial_prune(self) -> dict:
+        """Drop serial numbers that left the range's IVAS stock (returned,
+        used, blocked, moved). Taken (assigned) numbers stay so a no-code
+        expiry returns them to their own pasted position."""
+        data = self.ivas_paste_serials()
+        if not data:
+            return {}
+        changed = {}
+        with self._connect() as conn:
+            for rng, nums in list(data.items()):
+                ok = set()
+                for i in range(0, len(nums), 400):
+                    chunk = nums[i:i + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    for r in conn.execute(
+                            f"SELECT number FROM numbers WHERE number IN ({ph}) "
+                            "AND LOWER(range_name) = LOWER(?) AND status IN "
+                            "('available','assigned','watching') "
+                            "AND COALESCE(has_received_sms,0) = 0",
+                            list(chunk) + [rng]).fetchall():
+                        ok.add(str(r["number"]))
+                keep = [n for n in nums if n in ok]
+                if keep != nums:
+                    changed[rng] = len(nums) - len(keep)
+                    if keep:
+                        data[rng] = keep
+                    else:
+                        data.pop(rng, None)
+        if changed:
+            self.set_setting(self._SERIAL_KEY, json.dumps(data, sort_keys=True))
+        return changed
+
+    def _serial_reorder(self, rows, serials):
+        if not serials or not rows:
+            return list(rows)
+        idx = {k.lower(): {n: i for i, n in enumerate(v)} for k, v in serials.items()}
+        slots: dict = {}
+        for i, r in enumerate(rows):
+            k = str(r["range_name"] or "").lower()
+            if k in idx:
+                slots.setdefault(k, []).append(i)
+        out = list(rows)
+        for k, pos in slots.items():
+            im = idx[k]
+            items = [rows[i] for i in pos]
+            order = sorted(range(len(items)), key=lambda j: (
+                (0, im[str(items[j]["number"])]) if str(items[j]["number"]) in im
+                else (1, j)))
+            for p, j in zip(pos, order):
+                out[p] = items[j]
+        return out
+
     def assign_numbers_to_user(self, user_id, range_names, count):
         """Claim up to `count` DISTINCT stocked numbers for one user.
 
@@ -2783,6 +2889,8 @@ class BotDatabase:
             return []
         now = int(time.time())
         out = []
+        _serials = {k: v for k, v in self.ivas_paste_serials().items()
+                    if k.lower() in {n.lower() for n in names}}
         # IVASSerial: claims are serialized so two users tapping at the
         # same moment take serial 1 and 2, never both miss.
         _lk = getattr(type(self), "_ivas_claim_lock", None)
@@ -2803,8 +2911,10 @@ class BotDatabase:
                          n.number
                 LIMIT ?
                 """,
-                [n.lower() for n in names] + [user_id, want + 60],
+                [n.lower() for n in names] + [user_id, (want + 60) if not _serials else 1000000],
             ).fetchall()
+            if _serials:
+                rows = self._serial_reorder(rows, _serials)
             for row in rows:
                 if len(out) >= want:
                     break
@@ -4059,6 +4169,14 @@ class BotDatabase:
         out = {str(r["range_code"]) for r in rows}
         self._enabled_ranges_cache = (now_m, out)
         return set(out)
+
+    def get_enabled_service_range_codes(self) -> set[str]:
+        """Range codes ON in Hide/Show for at least one service."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT range_code FROM enabled_service_ranges"
+            ).fetchall()
+        return {str(r["range_code"]) for r in rows}
 
     def toggle_enabled_service(self, service_name: str) -> bool:
         """Toggle admin ON/OFF for a service; return True if now ON."""

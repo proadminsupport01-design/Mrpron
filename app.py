@@ -108,21 +108,60 @@ def _first_field(item,*keys):
 # full SMS in another (Prime 2026-12-23 Voltx panel copy). Collect every
 # code/message-shaped field, nested dicts included, and let the formatter
 # prefer the full SMS; a masked placeholder alone means retry, not deliver.
-_OTP_CODE_KEYS = {"otp","otp_code","code","verification_code","verify_code",
-                  "pin","masked_otp","otp_masked","display_code","otp_value"}
-_OTP_MSG_KEYS = {"message","sms","text","full_sms","full_message","body",
-                 "otp_message","sms_text","content","copy","copy_text",
-                 "copied_text","raw","raw_sms","sms_body"}
+# Keys are compared with punctuation removed, so smsText / sms_text /
+# SMS-Text all match. VoltxFast 2027-01-01: a Voltx code took ~3 min
+# because the full SMS was not found under a known key (masked 000000
+# only, correctly withheld). Wider key sets + any SMS-shaped string
+# value below, so an unknown/renamed field cannot hide the full SMS.
+def _norm_key(k) -> str:
+    return "".join(ch for ch in str(k or "").lower() if ch.isalnum())
+
+_OTP_CODE_KEYS = {_norm_key(k) for k in (
+    "otp", "otp_code", "code", "verification_code", "verify_code", "pin",
+    "masked_otp", "otp_masked", "display_code", "otp_value", "real_otp",
+    "actual_otp", "full_otp", "otp_digits", "security_code", "auth_code",
+    "confirmation_code", "login_code", "passcode", "one_time_code",
+    "otp_number", "code_value", "sms_code", "message_code")}
+_OTP_MSG_KEYS = {_norm_key(k) for k in (
+    "message", "sms", "text", "full_sms", "full_message", "body",
+    "otp_message", "sms_text", "content", "copy", "copy_text",
+    "copied_text", "raw", "raw_sms", "sms_body", "msg", "description",
+    "details", "detail", "note", "remark", "full_text", "message_text",
+    "sms_message", "otp_text", "text_message", "caption", "info",
+    "sms_content", "message_body", "original_message", "raw_message",
+    "full", "payload_text", "notification", "alert_text")}
+# Never treat these values as SMS text in the any-string scan.
+_OTP_SKIP_KEYS = {_norm_key(k) for k in (
+    "number", "full_number", "no_plus_number", "phone", "msisdn",
+    "mobile", "range", "range_code", "range_name", "service", "sid",
+    "service_name", "source", "sender", "time", "timestamp", "date",
+    "created_at", "received_at", "id", "otp_id", "sms_id", "message_id",
+    "country", "operator", "status", "url", "link", "username", "name")}
+
+def _looks_like_sms(text: str) -> bool:
+    """SMS-shaped string: words + a real code extract_otp can read."""
+    t = str(text or "").strip()
+    if len(t) < 15 or " " not in t:
+        return False
+    if sum(ch.isalpha() for ch in t) < 8:
+        return False
+    return extract_otp(t) is not None
 
 def _otp_fields(item):
     code_vals, msg_vals = [], []
     def _walk(node):
         if isinstance(node, dict):
             for k, v in node.items():
-                key = str(k).strip().lower()
+                key = _norm_key(k)
                 if isinstance(v, (str, int)) and str(v).strip():
-                    if key in _OTP_CODE_KEYS: code_vals.append(v)
-                    elif key in _OTP_MSG_KEYS: msg_vals.append(v)
+                    if key in _OTP_CODE_KEYS:
+                        code_vals.append(v)
+                    elif key in _OTP_MSG_KEYS:
+                        msg_vals.append(v)
+                    elif key not in _OTP_SKIP_KEYS and isinstance(v, str) \
+                            and _looks_like_sms(v):
+                        # Unknown/renamed field carrying the full SMS.
+                        msg_vals.append(v)
                 if isinstance(v, (dict, list)):
                     _walk(v)
         elif isinstance(node, list):
@@ -1264,6 +1303,9 @@ async def _hot_post_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> 
 STEX_PENDING_POLL = 1.0      # seconds between STEX /success-otp checks while numbers wait
 STEX_CONSOLE_INTERVAL = 4.5  # STEX /console (group feed) pace, background only
 STEX_HTTP_TIMEOUT = 8.0      # a hung STEX request cannot stall code checks for 20s
+VOLTX_PENDING_POLL = 1.0     # seconds between Voltx /success-otp checks while numbers wait
+VOLTX_CONSOLE_INTERVAL = 4.5 # Voltx /console (group feed) pace, background only
+VOLTX_HTTP_TIMEOUT = 5.0     # a hung Voltx request cannot stall code checks (was 20s)
 
 
 async def _2oo9_console_loop(
@@ -1275,8 +1317,23 @@ async def _2oo9_console_loop(
     sync_fn,
     number_getter=None,
 ) -> None:
-    """Poll a 2oo9 provider (StexSMS / VoltxSMS) /success-otp (~1s while numbers wait) & /console,
-    and refresh /liveaccess ranges in the background every 60s."""
+    """Poll a 2oo9 provider (StexSMS / VoltxSMS) /success-otp (~1s while
+    numbers wait) & /console, refresh /liveaccess ranges every 60s.
+
+    VoltxFast 2027-01-01 (Prime: code must go instantly; a Voltx code
+    took ~3 min live): Voltx gets the same fast path STEX got on
+    2026-12-26 -- /success-otp alone with a short 5s timeout (was the
+    20s client default, so one hung request stalled every check),
+    /console in the background at most one in flight every 4.5s (was:
+    a new console task spawned every 1s loop while pending). A real
+    code is required before match/seen/save; masked-only or
+    message-only items retry next poll and are never seen-marked.
+    Save/pay happens exactly once (split ":saved" key), the base seen
+    key is marked only after the user inbox send succeeds, so a failed
+    send retries next poll without double pay. /console hits carry
+    range+service only (no number in the code shape), so they cannot
+    safely deliver an assigned user's code and stay group-feed only.
+    """
     import time as _time
 
     thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
@@ -1284,20 +1341,38 @@ async def _2oo9_console_loop(
     last_access_sync = 0.0
     boot_ms = int((_time.time() - 30) * 1000)
     unmatched_logged: set[str] = set()
+    masked_since: dict[str, float] = {}
+    inflight: set[str] = set()
+    empty_logged: set[str] = set()
     pending_console = None
     provider_reqs: list = []
-    stex_last_console = -1e9
-    stex_prev_con = None
-    stex_pause_until = 0.0
+    last_console = -1e9
+    prev_con = None
+    pause_until = 0.0
+    if provider_key == "voltx":
+        http_timeout, console_interval, pending_poll = (
+            VOLTX_HTTP_TIMEOUT, VOLTX_CONSOLE_INTERVAL, VOLTX_PENDING_POLL)
+    else:
+        http_timeout, console_interval, pending_poll = (
+            STEX_HTTP_TIMEOUT, STEX_CONSOLE_INTERVAL, STEX_PENDING_POLL)
+
+    def _diag(result: str) -> None:
+        # Admin diagnostics (API Control detail page, English).
+        try:
+            setattr(bot, f"_{provider_key}_last_success_otp_at", _time.time())
+            setattr(bot, f"_{provider_key}_last_success_otp_result", result)
+        except Exception:
+            pass
 
     while not stop_event.is_set():
         had_timeout = False
-        if provider_key == "stex":
-            _now_p = asyncio.get_running_loop().time()
-            if _now_p < stex_pause_until:
-                # STEX 429 Retry-After: no STEX requests until it ends.
+        loop_started = asyncio.get_running_loop().time()
+        if provider_key in ("stex", "voltx"):
+            if loop_started < pause_until:
+                # 429 Retry-After: no requests to this provider until it ends.
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=stex_pause_until - _now_p)
+                    await asyncio.wait_for(stop_event.wait(),
+                                           timeout=pause_until - loop_started)
                 except asyncio.TimeoutError:
                     pass
                 continue
@@ -1314,80 +1389,92 @@ async def _2oo9_console_loop(
             provider_reqs = [r for r in active_reqs_sx if (r.get("provider") or "mk") == provider_key]
             # Assigned-number codes belong to Number path: deliver even if
             # Console (feed/group) is OFF. Console hits only when Console ON.
-            if provider_reqs and console_on and provider_key == "voltx":
-                con_task = asyncio.create_task(api_client.console())
-                try: succ_res = await api_client.success_otp()
-                except Exception as exc: succ_res = exc
-                con_res = None
-                # console processed next loop via background task result cache
-                pending_console = con_task
-            elif provider_reqs and provider_key == "stex":
-                # STEXFastCode 2026-12-26: pending user codes must not wait
-                # for the big global /console feed. success-otp alone, short
-                # timeout, every ~1s; console runs in background at most one
-                # in flight and only every 4.5s (group feed only).
+            # Pending user codes never wait for the big global /console
+            # feed: success-otp alone, short timeout, every ~1s; console
+            # runs in background, one in flight, every 4.5s.
+            if provider_reqs:
                 if console_on and (pending_console is None or pending_console.done()) \
-                        and (now_m - stex_last_console) >= STEX_CONSOLE_INTERVAL:
+                        and (now_m - last_console) >= console_interval:
                     if pending_console is not None and pending_console.done():
                         con_done = pending_console
                         pending_console = None
                         try:
-                            stex_prev_con = con_done.exception() or con_done.result()
+                            prev_con = con_done.exception() or con_done.result()
                         except asyncio.CancelledError:
-                            stex_prev_con = None
-                    stex_last_console = now_m
-                    pending_console = asyncio.create_task(api_client.console(timeout=STEX_HTTP_TIMEOUT))
-                try: succ_res = await api_client.success_otp(timeout=STEX_HTTP_TIMEOUT)
-                except Exception as exc: succ_res = exc
-                con_res = stex_prev_con
-                stex_prev_con = None
-            elif provider_reqs and console_on:
-                succ_res, con_res = await asyncio.gather(
-                    api_client.success_otp(), api_client.console(), return_exceptions=True)
-            elif provider_reqs:
-                try: succ_res = await api_client.success_otp()
-                except Exception as exc: succ_res = exc
-                con_res = None
+                            prev_con = None
+                    last_console = now_m
+                    pending_console = asyncio.create_task(
+                        api_client.console(timeout=http_timeout))
+                try:
+                    succ_res = await api_client.success_otp(timeout=http_timeout)
+                except Exception as exc:
+                    succ_res = exc
+                con_res = prev_con
+                prev_con = None
             elif console_on:
                 succ_res = None
-                try: con_res = await api_client.console()
-                except Exception as exc: con_res = exc
+                try:
+                    con_res = await api_client.console(timeout=http_timeout)
+                except Exception as exc:
+                    con_res = exc
             else:
                 succ_res = con_res = None
             for _res429 in (succ_res, con_res):
-                if (provider_key == "stex" and isinstance(_res429, StexSMSError)
+                if (provider_key in ("stex", "voltx")
+                        and isinstance(_res429, StexSMSError)
                         and _res429.status_code == 429):
                     _ra = _res429.retry_after if _res429.retry_after else 10.0
-                    stex_pause_until = asyncio.get_running_loop().time() + min(max(_ra, 1.0), 120.0) + 0.5
-                    logger.warning("STEX 429: pausing STEX requests %.1fs (Retry-After)", _ra)
+                    pause_until = asyncio.get_running_loop().time() + min(max(_ra, 1.0), 120.0) + 0.5
+                    logger.warning("%s 429: pausing requests %.1fs (Retry-After)",
+                                   provider_key, _ra)
             if isinstance(succ_res, BaseException):
                 if isinstance(succ_res, StexSMSError):
                     if succ_res.status_code >= 500:
                         had_timeout = True
-                    logger.warning("StexSMS /success-otp error (%s): %s", succ_res.status_code, succ_res.message)
+                    logger.warning("%s /success-otp error (%s): %s",
+                                   provider_key, succ_res.status_code, succ_res.message)
+                    _diag(f"error {succ_res.status_code}")
                 else:
-                    logger.exception("Unexpected StexSMS /success-otp error: %s", succ_res)
+                    logger.exception("Unexpected %s /success-otp error: %s",
+                                     provider_key, succ_res)
+                    _diag("error")
             elif isinstance(succ_res, dict):
                 otps = _2oo9_items(succ_res, "otps")
-                if otps:
+                if not otps and provider_reqs:
+                    # Envelope-change detector: pending numbers but the
+                    # answer carried no items at all. Log once per shape.
+                    _sig = ",".join(sorted(str(k) for k in succ_res.keys()))
+                    if _sig not in empty_logged:
+                        empty_logged.add(_sig)
+                        logger.warning(
+                            "%s success-otp empty while %d number(s) wait "
+                            "keys=%s", provider_key, len(provider_reqs),
+                            sorted(succ_res.keys()))
+                    _diag("empty")
+                elif otps:
+                    _diag("ok")
 
-                    async def _deliver_stex_user(item: dict[str, Any]) -> None:
-                        raw_num = _first_field(item,"number","full_number","no_plus_number","phone","msisdn","mobile")
+                    async def _deliver_user(item: dict[str, Any]) -> None:
+                        raw_num = _first_field(item, "number", "full_number", "no_plus_number", "phone", "msisdn", "mobile")
                         num = _digits_only(raw_num)
                         # Full SMS (any field) wins over masked code field
                         # (000000); spaced code 046 060 -> copy 046060.
                         final_otp, msg_txt = _resolve_item_otp(item)
-                        item_time = _first_field(item,"time","created_at","received_at","timestamp")
-                        otp_id = str(_first_field(item,"otp_id","id","sms_id","message_id") or f"{num}:{item_time}:{msg_txt[:25]}")
+                        item_time = _first_field(item, "time", "created_at", "received_at", "timestamp")
+                        otp_id = str(_first_field(item, "otp_id", "id", "sms_id", "message_id") or f"{num}:{item_time}:{msg_txt[:25]}")
                         if not num:
                             return
-                        if not final_otp and not msg_txt:
-                            # Masked-only: do NOT mark seen, retry next poll
-                            # for the full SMS; never deliver 000000.
+                        if not final_otp:
+                            # Masked-only / message-only: no real code yet.
+                            # Do NOT match, save or mark seen; retry next
+                            # poll for the full SMS. Never deliver 000000.
+                            masked_since.setdefault(otp_id, _time.monotonic())
+                            _diag("masked-only")
                             log_key = f"masked:{otp_id}"
                             if log_key not in unmatched_logged:
                                 unmatched_logged.add(log_key)
-                                if len(unmatched_logged)>500: unmatched_logged.clear()
+                                if len(unmatched_logged) > 500:
+                                    unmatched_logged.clear()
                                 logger.warning("%s success-otp masked-only number ***%s keys=%s", provider_key, num[-4:], sorted(item.keys()))
                             return
                         req_info = _match_request(num, provider_reqs)
@@ -1396,82 +1483,133 @@ async def _2oo9_console_loop(
                             # later / number format may match next poll.
                             if otp_id not in unmatched_logged:
                                 unmatched_logged.add(otp_id)
-                                if len(unmatched_logged)>500: unmatched_logged.clear()
+                                if len(unmatched_logged) > 500:
+                                    unmatched_logged.clear()
                                 logger.warning("%s success-otp unmatched number ***%s keys=%s", provider_key, num[-4:], sorted(item.keys()))
                             return
-                        num = _digits_only(req_info.get("number")) or num
-                        if not await asyncio.to_thread(db.mark_sms_id_seen, f"{provider_key}_u:{otp_id}"):
+                        base_key = f"{provider_key}_u:{otp_id}"
+                        if base_key in inflight:
                             return
-                        owner_id = int(req_info["user_id"])
-                        rng_code = str(req_info.get("range_code") or "")
-                        country = strip_range_prefix(str(req_info.get("country") or rng_code or "Unknown"))
-                        # Requested service wins: SMS sender prefix may
-                        # mismatch (e.g. "Facebook:" prefix, Instagram code).
-                        req_svc = str(req_info.get("service_name") or "").strip()
-                        svc_from_msg = _infer_radar_service({}, msg_txt)
-                        svc = req_svc if req_svc and req_svc != "Any Service" else (
-                            svc_from_msg if svc_from_msg != "SMS" else str(_first_field(item,"sid","service","service_name","source") or "Service"))
-                        rate_bdt, rate_usd = _provider_rate(rng_code, num)
-                        global_pct_raw = db.get_setting("global_rate_pct", "off").strip().lower()
-                        if global_pct_raw not in ("", "off"):
-                            try:
-                                default_user_bdt = round(rate_bdt * float(global_pct_raw) / 100.0, 2)
-                            except ValueError:
-                                default_user_bdt = get_default_user_rate(rng_code, num)
-                        else:
-                            default_user_bdt = get_default_user_rate(rng_code, num)
-                        base_earn = db.get_effective_user_rate(rng_code, default_user_bdt, num, service_name=(req_info.get('service_name') or svc), country_name=country)
-                        user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
-                        payload = {"source": svc, "number": num, "range_name": country, "message": msg_txt}
-
-                        # Save first so the circled counter (❶ ❷ ❸…) includes this code.
-                        code_count = await asyncio.to_thread(
-                            db.save_message,
-                            number=num,
-                            source=svc,
-                            message=msg_txt,
-                            otp=final_otp,
-                            received_at=str(item.get("time") or ""),
-                            range_name=country,
-                            rate_bdt=rate_bdt,
-                            rate_usd=rate_usd,
-                            user_id=owner_id,
-                            user_earned_bdt=user_earn,
-                            provider=provider_key,
-                        )
-
-                        async def _send_u() -> None:
-                            try:
-                                u_txt, u_otp = _user_otp_text(payload, code_count=code_count, show_flag=db.get_setting("country_flag_enabled", "on") != "off", box_style=db.get_setting("box_style_enabled", "off") == "on")
-                                await bot.send_message(
-                                    owner_id,
-                                    u_txt,
-                                    reply_markup=user_otp_inline_keyboard(final_otp or u_otp, added_tk=user_earn),
-                                )
-                                db.update_mk_request_status(int(req_info["request_id"]), "success")
-                            except Exception as exc:
-                                logger.warning("StexSMS user DM failed (%s): %s", owner_id, exc)
-
-                        async def _send_g() -> None:
-                            if console_on and TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
+                        if await asyncio.to_thread(db.is_sms_id_seen, base_key):
+                            return
+                        inflight.add(base_key)
+                        try:
+                            num = _digits_only(req_info.get("number")) or num
+                            owner_id = int(req_info["user_id"])
+                            rng_code = str(req_info.get("range_code") or "")
+                            country = strip_range_prefix(str(req_info.get("country") or rng_code or "Unknown"))
+                            # Requested service wins: SMS sender prefix may
+                            # mismatch (e.g. "Facebook:" prefix, Instagram code).
+                            req_svc = str(req_info.get("service_name") or "").strip()
+                            svc_from_msg = _infer_radar_service({}, msg_txt)
+                            svc = req_svc if req_svc and req_svc != "Any Service" else (
+                                svc_from_msg if svc_from_msg != "SMS" else str(_first_field(item, "sid", "service", "service_name", "source") or "Service"))
+                            rate_bdt, rate_usd = _provider_rate(rng_code, num)
+                            global_pct_raw = db.get_setting("global_rate_pct", "off").strip().lower()
+                            if global_pct_raw not in ("", "off"):
                                 try:
-                                    g_txt, g_otp = format_otp_group_message(payload)
-                                    await bot.send_message(
-                                        TELEGRAM_LOG_CHAT_ID,
-                                        g_txt,
-                                        reply_markup=otp_group_inline_keyboard(final_otp or g_otp, bot.bot_username),
-                                        message_thread_id=thread_id,
+                                    default_user_bdt = round(rate_bdt * float(global_pct_raw) / 100.0, 2)
+                                except ValueError:
+                                    default_user_bdt = get_default_user_rate(rng_code, num)
+                            else:
+                                default_user_bdt = get_default_user_rate(rng_code, num)
+                            base_earn = db.get_effective_user_rate(rng_code, default_user_bdt, num, service_name=(req_info.get('service_name') or svc), country_name=country)
+                            user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
+                            payload = {"source": svc, "number": num, "range_name": country, "message": msg_txt}
+
+                            # Save/pay exactly once (split key), first so
+                            # the circled counter includes this code. A
+                            # later retry after a failed send re-sends
+                            # only; it never pays twice.
+                            if await asyncio.to_thread(db.mark_sms_id_seen, base_key + ":saved"):
+                                try:
+                                    code_count = await asyncio.to_thread(
+                                        db.save_message,
+                                        number=num, source=svc, message=msg_txt,
+                                        otp=final_otp,
+                                        received_at=str(item.get("time") or ""),
+                                        range_name=country, rate_bdt=rate_bdt,
+                                        rate_usd=rate_usd, user_id=owner_id,
+                                        user_earned_bdt=user_earn,
+                                        provider=provider_key,
                                     )
                                 except Exception as exc:
-                                    logger.warning("StexSMS user group post failed: %s", exc)
+                                    logger.warning("%s save_message failed: %s",
+                                                   provider_key, exc)
+                                    code_count = 1
+                            else:
+                                try:
+                                    code_count = max(1, await asyncio.to_thread(
+                                        db.count_user_codes_on_number, num, owner_id))
+                                except Exception:
+                                    code_count = 1
 
-                        async with tg_sem:
-                            await _deliver_user_first_then_group(
-                                _send_u(), _send_g(), semaphore=tg_sem)
-                        user_earn = await bot.apply_lucky_code(owner_id, user_earn)
-                        await bot.notify_withdraw_unlocked(owner_id, user_earn)
+                            user_ok = False
+                            async with tg_sem:
+                                # 1) User inbox FIRST.
+                                try:
+                                    u_txt, u_otp = _user_otp_text(payload, code_count=code_count, show_flag=db.get_setting("country_flag_enabled", "on") != "off", box_style=db.get_setting("box_style_enabled", "off") == "on")
+                                    _ures = await bot.send_message(
+                                        owner_id, u_txt,
+                                        reply_markup=user_otp_inline_keyboard(final_otp or u_otp, added_tk=user_earn),
+                                    )
+                                    user_ok = bool(_ures) and (_ures.get("ok", True) is not False)
+                                    if user_ok:
+                                        db.update_mk_request_status(int(req_info["request_id"]), "success")
+                                except Exception as exc:
+                                    logger.warning("%s user DM failed (%s): %s",
+                                                   provider_key, owner_id, exc)
+                                # 2) OTP group LAST, only after the user
+                                # inbox delivery succeeded (Prime order
+                                # 2027-01-01: copy/save -> user -> group),
+                                # deduped by its own split key.
+                                if user_ok and console_on and TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off" \
+                                        and not await asyncio.to_thread(db.is_sms_id_seen, base_key + ":group"):
+                                    async def _send_g() -> None:
+                                        try:
+                                            g_txt, g_otp = format_otp_group_message(payload)
+                                            _gres = await bot.send_message(
+                                                TELEGRAM_LOG_CHAT_ID, g_txt,
+                                                reply_markup=otp_group_inline_keyboard(final_otp or g_otp, bot.bot_username),
+                                                message_thread_id=thread_id,
+                                            )
+                                            if bool(_gres) and (_gres.get("ok", True) is not False):
+                                                await asyncio.to_thread(
+                                                    db.mark_sms_id_seen, base_key + ":group")
+                                        except Exception as exc:
+                                            logger.warning("%s user group post failed: %s",
+                                                           provider_key, exc)
+                                    _schedule_otp_group(_send_g())
+                            if not user_ok:
+                                # Not seen-marked: next poll retries the
+                                # user send (save/pay already done once).
+                                logger.warning(
+                                    "%s code for ***%s saved, user send failed; "
+                                    "will retry next poll", provider_key, num[-4:])
+                                return
+                            await asyncio.to_thread(db.mark_sms_id_seen, base_key)
+                            _waited = masked_since.pop(otp_id, None)
+                            if _waited is not None:
+                                logger.info(
+                                    "%s code delivered number ***%s delay=%.1fs "
+                                    "(masked-only first, full SMS later)",
+                                    provider_key, num[-4:],
+                                    _time.monotonic() - _waited)
+                            else:
+                                logger.info("%s code delivered number ***%s",
+                                            provider_key, num[-4:])
+                            user_earn = await bot.apply_lucky_code(owner_id, user_earn)
+                            await bot.notify_withdraw_unlocked(owner_id, user_earn)
+                        finally:
+                            inflight.discard(base_key)
 
-                    await asyncio.gather(*(_deliver_stex_user(it) for it in otps), return_exceptions=True)
+                    _results = await asyncio.gather(
+                        *(_deliver_user(it) for it in otps),
+                        return_exceptions=True)
+                    for _r in _results:
+                        if isinstance(_r, BaseException) and not isinstance(_r, asyncio.CancelledError):
+                            logger.exception("%s code delivery failed: %s",
+                                             provider_key, _r)
 
             if con_res is None and pending_console is not None and pending_console.done():
                 con_res = pending_console.exception() or pending_console.result()
@@ -1480,18 +1618,20 @@ async def _2oo9_console_loop(
                 if isinstance(con_res, StexSMSError):
                     if con_res.status_code >= 500:
                         had_timeout = True
-                    logger.warning("StexSMS /console error (%s): %s", con_res.status_code, con_res.message)
+                    logger.warning("%s /console error (%s): %s",
+                                   provider_key, con_res.status_code, con_res.message)
                 else:
-                    logger.exception("Unexpected StexSMS /console error: %s", con_res)
+                    logger.exception("Unexpected %s /console error: %s",
+                                     provider_key, con_res)
             else:
-                hits = _2oo9_items(con_res, "hits") if isinstance(con_res,dict) else []
+                hits = _2oo9_items(con_res, "hits") if isinstance(con_res, dict) else []
 
-                async def _deliver_stex_hit(h: dict[str, Any]) -> None:
-                    hit_time = int(_first_field(h,"time","created_at","timestamp") or 0) if str(_first_field(h,"time","created_at","timestamp") or "").isdigit() else 0
+                async def _deliver_hit(h: dict[str, Any]) -> None:
+                    hit_time = int(_first_field(h, "time", "created_at", "timestamp") or 0) if str(_first_field(h, "time", "created_at", "timestamp") or "").isdigit() else 0
                     if hit_time and hit_time < boot_ms:
                         return
-                    rng = strip_range_prefix(str(_first_field(h,"range","range_code","range_name") or "").strip().upper())
-                    sid = str(_first_field(h,"sid","service","service_name","source") or "Service").strip()
+                    rng = strip_range_prefix(str(_first_field(h, "range", "range_code", "range_name") or "").strip().upper())
+                    sid = str(_first_field(h, "sid", "service", "service_name", "source") or "Service").strip()
                     otp_val, msg_txt = _resolve_item_otp(h)
                     if not rng or (not otp_val and not msg_txt):
                         return  # masked-only: retry next poll, never post 000000
@@ -1502,47 +1642,56 @@ async def _2oo9_console_loop(
                     # the first poll after a start (no re-post).
                     if not _console_should_forward(provider_key, hit_key, live=bool(hit_time)):
                         return
-                    db.console_seen_add(hit_key)
-
                     clean_digits = "".join(ch for ch in rng if ch.isdigit())
                     c_name = country_for_range(clean_digits or rng)
                     _, c_disp = format_country_with_flag(c_name, clean_digits or rng)
-                    rate_bdt, rate_usd = _provider_rate(rng, clean_digits or rng)
 
-                    async def _send_hit_group() -> None:
-                        if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
-                            card_text, card_otp = format_radar_feed_message({
-                                "country": c_name,
-                                "range": rng,
-                                "service": sid,
-                                "message": msg_txt,
-                            })
-                            async with tg_sem:
-                                await bot.send_message(
-                                    TELEGRAM_LOG_CHAT_ID,
-                                    card_text,
-                                    reply_markup=otp_group_inline_keyboard(card_otp or otp_val or None, bot.bot_username),
-                                    message_thread_id=thread_id,
-                                )
-
-                    await asyncio.gather(
-                        _send_hit_group(),
-                        asyncio.to_thread(db.add_console_hit, sid, rng, c_disp, provider_key),
-                        return_exceptions=True,
-                    )
+                    sent_ok = False
+                    if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
+                        card_text, card_otp = format_radar_feed_message({
+                            "country": c_name, "range": rng,
+                            "service": sid, "message": msg_txt,
+                        })
+                        async with tg_sem:
+                            _hres = await bot.send_message(
+                                TELEGRAM_LOG_CHAT_ID, card_text,
+                                reply_markup=otp_group_inline_keyboard(card_otp or otp_val or None, bot.bot_username),
+                                message_thread_id=thread_id,
+                            )
+                        sent_ok = bool(_hres) and (_hres.get("ok", True) is not False)
+                    else:
+                        sent_ok = True  # group off: remember, do not re-check forever
+                    if sent_ok:
+                        db.console_seen_add(hit_key)
+                        try:
+                            await asyncio.to_thread(
+                                db.add_console_hit, sid, rng, c_disp, provider_key)
+                        except Exception as exc:
+                            logger.warning("%s console hit record failed: %s",
+                                           provider_key, exc)
 
                 if hits:
-                    await asyncio.gather(*(_deliver_stex_hit(h) for h in hits), return_exceptions=True)
+                    _hresults = await asyncio.gather(
+                        *(_deliver_hit(h) for h in hits),
+                        return_exceptions=True)
+                    for _r in _hresults:
+                        if isinstance(_r, BaseException) and not isinstance(_r, asyncio.CancelledError):
+                            logger.exception("%s console hit failed: %s",
+                                             provider_key, _r)
                 if isinstance(con_res, dict):
                     _CONSOLE_PRIMED[provider_key] = True
 
         try:
-            if provider_key == "voltx":
-                delay = 3.0 if had_timeout else (1.0 if provider_reqs else 4.5)
-            elif provider_key == "stex":
-                # STEXFastCode: ~1s while any STEX number waits for a code
-                # (same platform/pace as Voltx, live since 2026-12-23).
-                delay = 3.0 if had_timeout else (STEX_PENDING_POLL if provider_reqs else 4.5)
+            if provider_key in ("voltx", "stex"):
+                if had_timeout:
+                    delay = 3.0
+                elif provider_reqs:
+                    # Keep the ~1s check cadence from loop start, so a
+                    # 300ms fetch does not stretch checks to 1.3s.
+                    _elapsed = asyncio.get_running_loop().time() - loop_started
+                    delay = max(0.2, pending_poll - _elapsed)
+                else:
+                    delay = 4.5
             else:
                 delay = 12.0 if (enabled_getter() and had_timeout) else 4.5
             await asyncio.wait_for(stop_event.wait(), timeout=delay)
@@ -2345,20 +2494,89 @@ async def ivas_webhook(request: Request) -> dict[str, Any]:
     event = str(body.get("event") or body.get("type") or "")
     data = body.get("data") or body.get("message") or {}
     bot._ivas_last_webhook_at = __import__("time").time()
+    # EditName 2026-12-28: IVAS docs — answer 2xx within 5 seconds, do
+    # slow work after. Telegram sends / DB writes / syncs run in ONE
+    # background worker (FIFO lock keeps arrival order); the reply goes
+    # back to IVAS at once so a slow Telegram can never trip the
+    # "20 failures in a row -> webhook off" rule.
+    _t = asyncio.create_task(_ivas_webhook_process(bot, event, data, body))
+    _WEBHOOK_TASKS.add(_t)
+    _t.add_done_callback(_WEBHOOK_TASKS.discard)
+    return {"ok": True}
+
+
+_WEBHOOK_TASKS: set = set()
+_WEBHOOK_LOCK: asyncio.Lock | None = None
+
+
+def _ivas_event_range(data) -> str:
+    """Range name from a number.assigned/removed payload (several shapes).
+    Returns "" when IVAS did not send one (never "Unknown")."""
+    if not isinstance(data, dict):
+        return ""
+    cands = []
+    for k in ("range_name", "rangeName", "range_title", "range_label", "range"):
+        v = data.get(k)
+        if isinstance(v, dict):
+            for kk in ("name", "range_name", "title", "label"):
+                if v.get(kk):
+                    cands.append(v.get(kk))
+                    break
+        elif v not in (None, ""):
+            cands.append(v)
+    num = data.get("number")
+    if isinstance(num, dict):
+        for k in ("range_name", "range"):
+            v = num.get(k)
+            if isinstance(v, dict):
+                v = v.get("name")
+            if v:
+                cands.append(v)
+    for c in cands:
+        name = str(c or "").strip()
+        if name and name.lower() not in ("unknown", "none", "null"):
+            return name
+    return ""
+
+
+def _ivas_event_number(data) -> str:
+    if not isinstance(data, dict):
+        return ""
+    v = data.get("number") or data.get("phone_number") or data.get("phone") or data.get("msisdn")
+    if isinstance(v, dict):
+        v = v.get("number") or v.get("phone") or v.get("msisdn") or ""
+    return "".join(ch for ch in str(v or "") if ch.isdigit())
+
+
+async def _ivas_webhook_process(bot, event, data, body) -> None:
+    global _WEBHOOK_LOCK
+    if _WEBHOOK_LOCK is None:
+        _WEBHOOK_LOCK = asyncio.Lock()
+    async with _WEBHOOK_LOCK:
+        try:
+            await _ivas_webhook_process_inner(bot, event, data, body)
+        except Exception:
+            logger.exception("IVAS webhook processing failed (%s)", event)
+
+
+async def _ivas_webhook_process_inner(bot, event, data, body) -> None:
     thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
 
     if event == "number.assigned":
-        num = str(data.get("number") or "").strip().lstrip("+")
-        rng = str(data.get("range_name") or "Unknown").strip()
-        if num:
+        num = _ivas_event_number(data)
+        rng = _ivas_event_range(data)
+        if num and rng:
+            # Number usable at once; the card waits for the debounced
+            # sync so it shows the whole batch's stock, not "1".
             await asyncio.to_thread(db.bulk_upsert_numbers, [(num, rng)])
-            # IVASStockCard 2026-12-28: new range -> admin card.
-            try:
-                bot._ivas_range_lifecycle_bg(False)
-            except Exception:
-                pass
+        # No range in the payload: never park it in "Unknown" — the
+        # triggered sync brings it in under its real range.
+        try:
+            bot._ivas_event_sync_schedule("number.assigned")
+        except Exception:
+            logger.exception("ivas event sync schedule failed")
     elif event == "number.removed":
-        num = str(data.get("number") or "").strip().lstrip("+")
+        num = _ivas_event_number(data)
         if num:
             await asyncio.to_thread(db.remove_number, num)
             # Returned on IVAS -> range at 0 is removed from the bot.
@@ -2366,6 +2584,10 @@ async def ivas_webhook(request: Request) -> dict[str, Any]:
                 bot._ivas_range_lifecycle_bg(True)
             except Exception:
                 pass
+        try:
+            bot._ivas_event_sync_schedule("number.removed")
+        except Exception:
+            logger.exception("ivas event sync schedule failed")
     elif event in ("message.received", "sms.received", "message", ""):
         _payload = data if isinstance(data, dict) and data else body
         if isinstance(_payload, dict) and (_payload.get("number")
@@ -2373,8 +2595,6 @@ async def ivas_webhook(request: Request) -> dict[str, Any]:
                 or isinstance(_payload.get("data"), dict)
                 or isinstance(_payload.get("message"), dict)):
             await _process_ivas_message(bot, _payload, live=True)
-
-    return {"ok": True}
 
 
 if __name__ == "__main__":
